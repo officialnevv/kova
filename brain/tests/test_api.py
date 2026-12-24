@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+import llm
+import main
+from llm import (
+    FactChanges,
+    KovaReply,
+    LLMError,
+    LLMTimeoutError,
+    build_prompt,
+)
+from memory import (
+    EVENT_LIMIT,
+    Event,
+    Fact,
+    apply_fact_changes,
+    list_facts,
+    recent_events,
+    record_exchange,
+)
+
+client = TestClient(main.app)
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    db_path = tmp_path / "brain.db"
+    monkeypatch.setattr(main, "DB_PATH", db_path)
+
+    async def noop_extract(*args, **kwargs) -> FactChanges:
+        return FactChanges(upsert=[], delete=[])
+
+    monkeypatch.setattr(main, "extract_facts", noop_extract)
+    return db_path
+
+
+def test_health() -> None:
+    response = client.get("/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["model"] == main.DEFAULT_MODEL
+
+
+def test_ask_returns_spoken_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+        assert text == "What is 2 + 2?"
+        assert source == "pc"
+        assert history == []
+        assert facts == []
+        return KovaReply(speech="Four.", subtitle="4")
+
+    monkeypatch.setattr(main, "ask_kova", fake_ask)
+
+    response = client.post("/ask", json={"text": "What is 2 + 2?", "source": "pc"})
+    assert response.status_code == 200
+    assert response.json() == {"speech": "Four.", "subtitle": "4"}
+
+
+def test_ask_returns_silent_reply(monkeypatch: pytest.MonkeyPatch, isolated_env: Path) -> None:
+    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+        return KovaReply(speech=None, subtitle="Music paused")
+
+    monkeypatch.setattr(main, "ask_kova", fake_ask)
+
+    response = client.post("/ask", json={"text": "pause music", "source": "pc"})
+    assert response.status_code == 200
+    assert response.json() == {"speech": None, "subtitle": "Music paused"}
+
+    events = recent_events(db_path=isolated_env)
+    assert [(e.role, e.source, e.content) for e in events] == [
+        ("user", "pc", "pause music"),
+        ("assistant", "pc", "[silent: Music paused]"),
+    ]
+
+
+def test_ask_rejects_blank_text() -> None:
+    response = client.post("/ask", json={"text": "   "})
+    assert response.status_code == 422
+
+
+def test_ask_handles_llm_error_without_saving(
+    monkeypatch: pytest.MonkeyPatch, isolated_env: Path
+) -> None:
+    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+        raise LLMError("agy failed")
+
+    monkeypatch.setattr(main, "ask_kova", fake_ask)
+
+    response = client.post("/ask", json={"text": "hello"})
+    assert response.status_code == 502
+    assert "agy failed" in response.json()["detail"]
+    assert recent_events(db_path=isolated_env) == []
+
+
+def test_ask_handles_llm_timeout_without_saving(
+    monkeypatch: pytest.MonkeyPatch, isolated_env: Path
+) -> None:
+    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+        raise LLMTimeoutError("timed out")
+
+    monkeypatch.setattr(main, "ask_kova", fake_ask)
+
+    response = client.post("/ask", json={"text": "hello"})
+    assert response.status_code == 504
+    assert "timed out" in response.json()["detail"]
+    assert recent_events(db_path=isolated_env) == []
+
+
+def test_ask_shares_context_across_devices(
+    monkeypatch: pytest.MonkeyPatch, isolated_env: Path
+) -> None:
+    seen_histories: list[list[Event]] = []
+
+    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+        seen_histories.append(list(history))
+        if source == "phone":
+            return KovaReply(speech="Got it, mechanical keyboard for Sami.", subtitle="Noted Sami's gift")
+        return KovaReply(speech="A mechanical keyboard.", subtitle="Sami's gift")
+
+    monkeypatch.setattr(main, "ask_kova", fake_ask)
+
+    r1 = client.post(
+        "/ask",
+        json={"text": "Remember Sami's birthday gift is a mechanical keyboard", "source": "phone"},
+    )
+    assert r1.status_code == 200
+
+    r2 = client.post(
+        "/ask",
+        json={"text": "What gift did I mention for Sami?", "source": "pc"},
+    )
+    assert r2.status_code == 200
+
+    assert seen_histories[0] == []
+    assert [(e.role, e.source, e.content) for e in seen_histories[1]] == [
+        ("user", "phone", "Remember Sami's birthday gift is a mechanical keyboard"),
+        ("assistant", "phone", "Got it, mechanical keyboard for Sami."),
+    ]
+    assert len(recent_events(db_path=isolated_env)) == 4
+
+
+def test_events_rolling_window_caps_at_limit(isolated_env: Path) -> None:
+    for i in range(15):
+        record_exchange(f"u{i}", f"a{i}", source="cli", db_path=isolated_env)
+
+    events = recent_events(db_path=isolated_env)
+    assert len(events) == EVENT_LIMIT
+    assert events[0].content == "a2"
+    assert events[-1].content == "a14"
+    assert [e.id for e in events] == sorted(e.id for e in events)
+
+
+def test_facts_upsert_update_and_delete(isolated_env: Path) -> None:
+    apply_fact_changes(
+        [("Sami Birthday Gift", "Mechanical keyboard"), ("user_dog", "Milo")],
+        [],
+        db_path=isolated_env,
+    )
+    assert [(f.key, f.value) for f in list_facts(db_path=isolated_env)] == [
+        ("sami_birthday_gift", "Mechanical keyboard"),
+        ("user_dog", "Milo"),
+    ]
+
+    apply_fact_changes(
+        [("sami_birthday_gift", "Noise-canceling headphones")],
+        ["user_dog"],
+        db_path=isolated_env,
+    )
+    assert [(f.key, f.value) for f in list_facts(db_path=isolated_env)] == [
+        ("sami_birthday_gift", "Noise-canceling headphones"),
+    ]
+
+
+def test_background_fact_pass_learns_updates_and_injects_facts(
+    monkeypatch: pytest.MonkeyPatch, isolated_env: Path
+) -> None:
+    seen_facts: list[list[tuple[str, str]]] = []
+
+    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+        seen_facts.append([(f.key, f.value) for f in facts])
+        return KovaReply(speech="Got it.", subtitle="Noted")
+
+    async def fake_extract(user_text: str, assistant_text: str, *, source="cli", facts=(), history=()) -> FactChanges:
+        if "keyboard" in user_text:
+            return FactChanges(upsert=[("sami_birthday_gift", "Mechanical keyboard")], delete=[])
+        if "headphones" in user_text:
+            assert any(f.key == "sami_birthday_gift" for f in facts)
+            return FactChanges(upsert=[("sami_birthday_gift", "Headphones")], delete=[])
+        return FactChanges(upsert=[], delete=[])
+
+    monkeypatch.setattr(main, "ask_kova", fake_ask)
+    monkeypatch.setattr(main, "extract_facts", fake_extract)
+
+    assert client.post("/ask", json={"text": "Sami's gift is a keyboard", "source": "phone"}).status_code == 200
+    assert client.post("/ask", json={"text": "Actually make it headphones", "source": "pc"}).status_code == 200
+    assert client.post("/ask", json={"text": "What am I getting Sami?", "source": "pc"}).status_code == 200
+
+    assert seen_facts == [
+        [],
+        [("sami_birthday_gift", "Mechanical keyboard")],
+        [("sami_birthday_gift", "Headphones")],
+    ]
+    assert [(f.key, f.value) for f in list_facts(db_path=isolated_env)] == [
+        ("sami_birthday_gift", "Headphones"),
+    ]
+
+
+def test_background_fact_error_does_not_fail_ask(
+    monkeypatch: pytest.MonkeyPatch, isolated_env: Path
+) -> None:
+    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+        return KovaReply(speech="All good.", subtitle="OK")
+
+    async def failing_extract(*args, **kwargs) -> FactChanges:
+        raise LLMError("extractor blew up")
+
+    monkeypatch.setattr(main, "ask_kova", fake_ask)
+    monkeypatch.setattr(main, "extract_facts", failing_extract)
+
+    response = client.post("/ask", json={"text": "Remember my favorite color is green"})
+    assert response.status_code == 200
+    assert response.json() == {"speech": "All good.", "subtitle": "OK"}
+    assert list_facts(db_path=isolated_env) == []
+
+
+def test_build_prompt_includes_facts_and_recent_context() -> None:
+    facts = [Fact("sami_birthday_gift", "Headphones", "2026-12-25T00:00:00Z")]
+    history = [
+        Event(1, "user", "phone", "Sami likes tea", "2026-12-25T00:00:00Z"),
+        Event(2, "assistant", "phone", "Got it.", "2026-12-25T00:00:01Z"),
+    ]
+    prompt = build_prompt("What does Sami like?", "pc", history, facts)
+    assert "Known facts about the user:\n- sami_birthday_gift: Headphones" in prompt
+    assert "[2026-12-25T00:00:00Z | phone] User: Sami likes tea" in prompt
+    assert "[2026-12-25T00:00:01Z | phone] Kova: Got it." in prompt
+    assert "Current message:\nDevice: pc\nUser: What does Sami like?" in prompt
+
+
+def test_agy_runs_in_isolated_temp_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            payload = {
+                "status": "SUCCESS",
+                "structured_output": {"speech": "Hi.", "subtitle": "Greeting"},
+            }
+            return json.dumps(payload).encode("utf-8"), b""
+
+    async def fake_exec(*args, **kwargs):
+        captured["cwd"] = kwargs.get("cwd")
+        return FakeProc()
+
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/agy")
+    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
+
+    reply = asyncio.run(llm.ask_kova("hi"))
+    assert reply == KovaReply(speech="Hi.", subtitle="Greeting")
+
+    cwd = Path(str(captured["cwd"])).resolve()
+    repo_root = Path(__file__).resolve().parents[2]
+    assert cwd == (Path(tempfile.gettempdir()) / "kova-agy").resolve()
+    assert repo_root not in cwd.parents and cwd != repo_root
+
+
+def test_extract_facts_parses_structured_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_run_agy(prompt: str, schema: dict, *, model: str, timeout: float) -> dict:
+        assert "sami_birthday_gift" in prompt
+        return {
+            "upsert": [{"key": "sami_birthday_gift", "value": "Headphones"}],
+            "delete": ["old_key"],
+        }
+
+    monkeypatch.setattr(llm, "_run_agy", fake_run_agy)
+
+    changes = asyncio.run(
+        llm.extract_facts(
+            "Actually getting Sami headphones",
+            "Got it.",
+            source="pc",
+            facts=[Fact("sami_birthday_gift", "Keyboard", "2026-12-25T00:00:00Z")],
+        )
+    )
+    assert changes == FactChanges(
+        upsert=[("sami_birthday_gift", "Headphones")],
+        delete=["old_key"],
+    )

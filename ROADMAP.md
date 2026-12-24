@@ -25,8 +25,8 @@ Build **bottom-up**, one small step at a time. Each tier must be understood, tes
 ## Tier 1 · Rock-Solid Base (The Brain)
 *Goal: A working, testable Brain that talks to Gemini Helium (`Low`) and remembers you across restarts—zero UI, zero voice yet.*
 
-- [ ] **1.1** Scaffold `brain/` (Python FastAPI) with a `/health` endpoint and `/ask` endpoint that calls `agy` CLI (Gemini Helium `Low`) and returns structured `{ speech, subtitle }`.
-- [ ] **1.2** Add SQLite (`brain/data/brain.db`) with the `events` rolling stream (last ~25 messages) so context persists across restarts with zero "chat threads".
+- [x] **1.1** Scaffold `brain/` (Python FastAPI) with a `/health` endpoint and `/ask` endpoint that calls `agy` CLI (Gemini Helium `Low`) and returns structured `{ speech, subtitle }`.
+- [x] **1.2** Add SQLite (`brain/data/brain.db`) with the `events` rolling stream (last ~25 messages) so context persists across restarts with zero "chat threads".
 - [ ] **1.3** Add `facts` table + background extraction/update pass so Kova learns durable facts about you and updates them when things change.
 - [ ] **1.4** Add `memories` (with `sqlite-vec` semantic search) and `tasks` table so Kova can recall past topics and track open requests.
 - [ ] **1.5** Run `brain/` inside **Termux** on your phone (`termux-wake-lock`) and verify `/ask` works from both your phone (`localhost`) and your Windows PC over Tailscale.
