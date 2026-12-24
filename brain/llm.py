@@ -12,9 +12,10 @@ from pathlib import Path
 from devices.mcp_bridge import MCPError, MCPTool, MCPToolResult, format_tools_for_prompt
 from memory import Event, Fact, Memory, NewMemory, NewTask, Task, TaskUpdate
 
-DEFAULT_MODEL = os.getenv("KOVA_MODEL", "gemini-helium-low")
+DEFAULT_MODEL = os.getenv("KOVA_MODEL") or "gemini-helium-low"
+DEFAULT_TOOL_MODEL = os.getenv("KOVA_TOOL_MODEL") or "gemini-helium-medium"
 DEFAULT_TIMEOUT_SECONDS = float(os.getenv("KOVA_LLM_TIMEOUT", "60"))
-MAX_TOOL_STEPS = 4
+MAX_TOOL_STEPS = 10
 
 RESPONSE_SCHEMA: dict = {
     "type": "object",
@@ -129,11 +130,16 @@ where a subtle confirmation tick is enough.
 
 TOOL_RULES_PROMPT = """\
 Tool-use rules:
-- If the user asks you to check or do something on their Windows PC, set `tool_call` \
-to `{"name": "<tool>", "arguments_json": "<JSON object string>"}` and leave `speech` as null.
-- Prefer fast headless tools (`PowerShell`, `App`, `FileSystem`) over GUI clicks when possible.
-- Once you have the tool result (or if no PC tool is needed), set `tool_call` to null and \
-give your final `speech` (or null for simple silent actions like opening an app) and `subtitle`.\
+- Complete the ENTIRE user request autonomously before setting `tool_call` to null. \
+Never stop after an intermediate step and never report partial progress (like "I opened X") \
+when more of the request remains — keep issuing tool calls until every part is done.
+- To run a tool, set `tool_call` to `{"name": "<tool>", "arguments_json": "<JSON object string>"}` \
+and leave `speech` as null.
+- Prefer fast headless tools (`PowerShell`, `App`, `FileSystem`) over GUI clicks, and combine \
+multi-step OS tasks into a single `PowerShell` command when possible.
+- Verify the result if needed (or retry on error) before finishing.
+- Only after the full request is completed (or if no PC tool is needed), set `tool_call` to null \
+and give your final `speech` (or null for simple silent actions like opening an app) and `subtitle`.\
 """
 
 MEMORY_EXTRACTION_PROMPT = """\
@@ -381,6 +387,7 @@ async def ask_kova(
     pc_status: str | None = None,
     call_tool: ToolCaller | None = None,
     model: str = DEFAULT_MODEL,
+    tool_model: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> KovaReply:
     if not tools or call_tool is None:
@@ -392,6 +399,7 @@ async def ask_kova(
 
     available_names = {t.name for t in tools}
     tool_trace: list[ToolTrace] = []
+    escalated_model = tool_model or DEFAULT_TOOL_MODEL
 
     for _ in range(MAX_TOOL_STEPS):
         prompt = build_prompt(
@@ -404,8 +412,9 @@ async def ask_kova(
             tools=tools,
             tool_trace=tool_trace,
         )
+        step_model = escalated_model if tool_trace else model
         structured = await _run_agy(
-            prompt, TOOL_RESPONSE_SCHEMA, model=model, timeout=timeout
+            prompt, TOOL_RESPONSE_SCHEMA, model=step_model, timeout=timeout
         )
         raw_call = structured.get("tool_call")
         if raw_call is None:
@@ -449,7 +458,9 @@ async def ask_kova(
         memories,
         tool_trace=tool_trace,
     )
-    structured = await _run_agy(final_prompt, RESPONSE_SCHEMA, model=model, timeout=timeout)
+    structured = await _run_agy(
+        final_prompt, RESPONSE_SCHEMA, model=escalated_model, timeout=timeout
+    )
     return _parse_reply(structured)
 
 

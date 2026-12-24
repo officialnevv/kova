@@ -616,10 +616,12 @@ def test_ask_executes_pc_tool_and_replies(monkeypatch: pytest.MonkeyPatch) -> No
             return MCPToolResult(text="FreeGB: 142.5", is_error=False)
 
     step = 0
+    models_used: list[str] = []
 
     async def fake_run_agy(prompt: str, schema: dict, *, model: str, timeout: float) -> dict:
         nonlocal step
         step += 1
+        models_used.append(model)
         if step == 1:
             assert "Windows PC tools (online):" in prompt
             assert "PowerShell(command: string [required])" in prompt
@@ -648,6 +650,46 @@ def test_ask_executes_pc_tool_and_replies(monkeypatch: pytest.MonkeyPatch) -> No
         "subtitle": "D: drive 142.5 GB free",
     }
     assert tool_calls == [("PowerShell", {"command": "Get-PSDrive D"})]
+    assert models_used == [llm.DEFAULT_MODEL, llm.DEFAULT_TOOL_MODEL]
+
+
+def test_multistep_tool_loop_escalates_model_until_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert llm.MAX_TOOL_STEPS == 10
+    assert "ENTIRE user request" in llm.TOOL_RULES_PROMPT
+    assert "partial progress" in llm.TOOL_RULES_PROMPT
+    assert "single `PowerShell` command" in llm.TOOL_RULES_PROMPT
+
+    tools = [
+        MCPTool("App", "Launch apps.", {"type": "object", "properties": {"name": {"type": "string"}}}),
+        MCPTool("Type", "Type text.", {"type": "object", "properties": {"text": {"type": "string"}}}),
+    ]
+    executed: list[tuple[str, dict]] = []
+    models_used: list[str] = []
+
+    async def fake_call_tool(name: str, arguments: dict) -> MCPToolResult:
+        executed.append((name, arguments))
+        return MCPToolResult(text=f"{name} ok")
+
+    async def fake_run_agy(prompt: str, schema: dict, *, model: str, timeout: float) -> dict:
+        models_used.append(model)
+        if len(models_used) == 1:
+            return {"speech": None, "subtitle": "Opening Notepad", "tool_call": {"name": "App", "arguments_json": '{"name":"Notepad"}'}}
+        if len(models_used) == 2:
+            assert "App ok" in prompt
+            return {"speech": None, "subtitle": "Typing note", "tool_call": {"name": "Type", "arguments_json": '{"text":"hello"}'}}
+        assert "Type ok" in prompt
+        return {"speech": None, "subtitle": "Typed hello in Notepad", "tool_call": None}
+
+    monkeypatch.setattr(llm, "_run_agy", fake_run_agy)
+
+    reply = asyncio.run(
+        llm.ask_kova("Open Notepad and type hello", tools=tools, call_tool=fake_call_tool)
+    )
+    assert reply == KovaReply(speech=None, subtitle="Typed hello in Notepad")
+    assert executed == [("App", {"name": "Notepad"}), ("Type", {"text": "hello"})]
+    assert models_used == [llm.DEFAULT_MODEL, llm.DEFAULT_TOOL_MODEL, llm.DEFAULT_TOOL_MODEL]
 
 
 def test_ask_handles_offline_pc_gracefully(monkeypatch: pytest.MonkeyPatch) -> None:
