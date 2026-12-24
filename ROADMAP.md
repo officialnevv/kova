@@ -36,7 +36,7 @@ Build **bottom-up**, one small step at a time. Each tier must be understood, tes
 ## Tier 2 · Hands & Minimal Phone Overlay
 *Goal: Kova can control your Windows PC "as if you're there" and you can summon Kova by holding your phone's power button.*
 
-- [ ] **2.1** Set up **Windows MCP** on your Windows PC and connect it to the Brain via `devices/mcp_bridge.py` (test: *"Check free space on D: drive"*, *"Open Notepad"*).
+- [x] **2.1** Set up **Windows MCP** on your Windows PC and connect it to the Brain via `devices/mcp_bridge.py` (test: *"Check free space on D: drive"*, *"Open Notepad"*).
 - [ ] **2.2** Add **Wake-on-LAN** (`devices/wol.py`) + Windows Auto-Login test (verify booting PC from off and auto-connecting to Brain).
 - [ ] **2.3** Build `android-overlay/` (Kotlin + Jetpack Compose, solid dark charcoal + Material You):
   - First-time 1-page permission onboarding (shown once).
