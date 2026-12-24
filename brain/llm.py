@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from memory import Event, Fact
+from memory import Event, Fact, Memory, NewMemory, NewTask, Task, TaskUpdate
 
 DEFAULT_MODEL = os.getenv("KOVA_MODEL", "gemini-helium-low")
 DEFAULT_TIMEOUT_SECONDS = float(os.getenv("KOVA_LLM_TIMEOUT", "60"))
@@ -24,10 +24,10 @@ RESPONSE_SCHEMA: dict = {
     "additionalProperties": False,
 }
 
-FACT_EXTRACTION_SCHEMA: dict = {
+MEMORY_EXTRACTION_SCHEMA: dict = {
     "type": "object",
     "properties": {
-        "upsert": {
+        "facts_upsert": {
             "type": "array",
             "items": {
                 "type": "object",
@@ -39,12 +39,59 @@ FACT_EXTRACTION_SCHEMA: dict = {
                 "additionalProperties": False,
             },
         },
-        "delete": {
+        "facts_delete": {
             "type": "array",
             "items": {"type": "string"},
         },
+        "memories_add": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["topic", "summary", "tags"],
+                "additionalProperties": False,
+            },
+        },
+        "tasks_add": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "person": {"type": ["string", "null"]},
+                    "source_app": {"type": ["string", "null"]},
+                    "description": {"type": "string"},
+                    "due_at": {"type": ["string", "null"]},
+                },
+                "required": ["person", "source_app", "description", "due_at"],
+                "additionalProperties": False,
+            },
+        },
+        "tasks_update": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "status": {"type": ["string", "null"]},
+                    "description": {"type": ["string", "null"]},
+                    "due_at": {"type": ["string", "null"]},
+                },
+                "required": ["id", "status", "description", "due_at"],
+                "additionalProperties": False,
+            },
+        },
     },
-    "required": ["upsert", "delete"],
+    "required": [
+        "facts_upsert",
+        "facts_delete",
+        "memories_add",
+        "tasks_add",
+        "tasks_update",
+    ],
     "additionalProperties": False,
 }
 
@@ -59,24 +106,22 @@ where a subtle confirmation tick is enough.
 - subtitle: A brief visual caption (2 to 8 words) summarizing your reply or action.\
 """
 
-FACT_EXTRACTION_PROMPT = """\
-You maintain Kova's durable long-term memory of facts about the user, people, \
-preferences, projects, and plans.
+MEMORY_EXTRACTION_PROMPT = """\
+You maintain Kova's continuous memory across three stores in one pass:
+1. facts: Durable key-value facts about the user, people, preferences, projects, \
+or ongoing plans. Reuse the exact existing key in `facts_upsert` when updating a \
+stored fact; put retracted keys in `facts_delete`. Use short snake_case keys.
+2. memories: Notable topic notes, brainstorms, plans, or events worth recalling \
+later (e.g. gift ideas, trip discussions, project decisions). For each memory, \
+provide a concise `topic`, a short `summary`, and rich searchable `tags` (single \
+keywords including synonyms and related terms so keyword search finds it later).
+3. tasks: Actionable reminders, to-dos, or requests from people. Add new open tasks \
+in `tasks_add` (do not duplicate an existing open task). To complete, cancel, or \
+edit an existing open task, put its integer `id` in `tasks_update` with `status` \
+("open", "done", "cancelled", or null to keep unchanged) and updated fields (or null).
 
-Given the current stored facts, brief recent context, and the latest exchange, \
-decide if any durable facts should be added, updated, or deleted.
-
-Rules:
-- Only store durable facts worth remembering beyond this conversation (people, \
-preferences, personal details, projects, ongoing plans, gifts, habits).
-- Ignore transient commands, small talk, one-off questions, or ephemeral states \
-(like pausing music, volume changes, or math questions).
-- If a fact updates or replaces an existing stored fact, reuse its exact existing \
-key in `upsert` (do not create a duplicate key).
-- If the user retracts or invalidates an existing stored fact, put its exact key \
-in `delete`.
-- Use short, descriptive snake_case keys (e.g. `sami_birthday_gift`, `user_coffee_preference`).
-- If nothing durable changed, return empty arrays for both `upsert` and `delete`.\
+Ignore transient commands, small talk, or one-off questions (like pausing music, \
+volume changes, or math). Return empty arrays for anything unchanged.\
 """
 
 
@@ -87,9 +132,12 @@ class KovaReply:
 
 
 @dataclass(slots=True)
-class FactChanges:
-    upsert: list[tuple[str, str]]
-    delete: list[str]
+class MemoryUpdates:
+    facts_upsert: list[tuple[str, str]]
+    facts_delete: list[str]
+    memories_add: list[NewMemory]
+    tasks_add: list[NewTask]
+    tasks_update: list[TaskUpdate]
 
 
 class LLMError(RuntimeError):
@@ -116,38 +164,69 @@ def _format_facts(facts: Sequence[Fact]) -> str:
     return "\n".join(f"- {fact.key}: {fact.value}" for fact in facts)
 
 
+def _format_task(task: Task) -> str:
+    meta: list[str] = []
+    if task.person:
+        meta.append(f"person: {task.person}")
+    if task.source_app:
+        meta.append(f"via: {task.source_app}")
+    if task.due_at:
+        meta.append(f"due: {task.due_at}")
+    suffix = f" ({', '.join(meta)})" if meta else ""
+    return f"- [#{task.id}] {task.description}{suffix}"
+
+
+def _format_memory(memory: Memory) -> str:
+    date = memory.created_at[:10]
+    return f"- [{date}] {memory.topic}: {memory.summary}"
+
+
 def build_prompt(
     text: str,
     source: str,
     history: Sequence[Event] = (),
     facts: Sequence[Fact] = (),
+    tasks: Sequence[Task] = (),
+    memories: Sequence[Memory] = (),
 ) -> str:
     parts = [SYSTEM_PROMPT]
     if facts:
         parts.append(f"Known facts about the user:\n{_format_facts(facts)}")
+    if tasks:
+        task_lines = "\n".join(_format_task(task) for task in tasks)
+        parts.append(f"Open tasks & reminders:\n{task_lines}")
+    if memories:
+        mem_lines = "\n".join(_format_memory(mem) for mem in memories)
+        parts.append(f"Relevant past memories:\n{mem_lines}")
     if history:
         lines = "\n".join(_format_event(event) for event in history)
         parts.append(f"Recent context across devices (oldest to newest):\n{lines}")
-    if facts or history:
+    if facts or tasks or memories or history:
         parts.append(f"Current message:\nDevice: {source}\nUser: {text}")
     else:
         parts.append(f"Device: {source}\nUser: {text}")
     return "\n\n".join(parts)
 
 
-def build_fact_prompt(
+def build_memory_prompt(
     user_text: str,
     assistant_text: str,
     *,
     source: str,
     facts: Sequence[Fact] = (),
+    tasks: Sequence[Task] = (),
     history: Sequence[Event] = (),
 ) -> str:
-    parts = [FACT_EXTRACTION_PROMPT]
+    parts = [MEMORY_EXTRACTION_PROMPT]
     parts.append(
         f"Current stored facts:\n{_format_facts(facts)}"
         if facts
         else "Current stored facts:\n(none)"
+    )
+    parts.append(
+        "Current open tasks:\n" + "\n".join(_format_task(task) for task in tasks)
+        if tasks
+        else "Current open tasks:\n(none)"
     )
     if history:
         lines = "\n".join(_format_event(event) for event in history)
@@ -226,10 +305,12 @@ async def ask_kova(
     source: str = "cli",
     history: Sequence[Event] = (),
     facts: Sequence[Fact] = (),
+    tasks: Sequence[Task] = (),
+    memories: Sequence[Memory] = (),
     model: str = DEFAULT_MODEL,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> KovaReply:
-    prompt = build_prompt(text, source, history, facts)
+    prompt = build_prompt(text, source, history, facts, tasks, memories)
     structured = await _run_agy(prompt, RESPONSE_SCHEMA, model=model, timeout=timeout)
 
     speech = structured.get("speech")
@@ -242,49 +323,105 @@ async def ask_kova(
     return KovaReply(speech=speech, subtitle=subtitle)
 
 
-async def extract_facts(
+def _opt_str(value: object, field: str) -> str | None:
+    if value is None or isinstance(value, str):
+        return value
+    raise LLMError(f"Invalid {field} value: {value!r}")
+
+
+async def extract_memory_updates(
     user_text: str,
     assistant_text: str,
     *,
     source: str = "cli",
     facts: Sequence[Fact] = (),
+    tasks: Sequence[Task] = (),
     history: Sequence[Event] = (),
     model: str = DEFAULT_MODEL,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
-) -> FactChanges:
-    prompt = build_fact_prompt(
+) -> MemoryUpdates:
+    prompt = build_memory_prompt(
         user_text,
         assistant_text,
         source=source,
         facts=facts,
+        tasks=tasks,
         history=history,
     )
     structured = await _run_agy(
         prompt,
-        FACT_EXTRACTION_SCHEMA,
+        MEMORY_EXTRACTION_SCHEMA,
         model=model,
         timeout=timeout,
     )
 
-    raw_upserts = structured.get("upsert")
-    raw_deletes = structured.get("delete")
-    if not isinstance(raw_upserts, list) or not isinstance(raw_deletes, list):
-        raise LLMError(f"Invalid fact changes payload: {structured!r}")
+    raw_upserts = structured.get("facts_upsert")
+    raw_deletes = structured.get("facts_delete")
+    raw_memories = structured.get("memories_add")
+    raw_tasks_add = structured.get("tasks_add")
+    raw_tasks_update = structured.get("tasks_update")
+    if not all(
+        isinstance(x, list)
+        for x in (raw_upserts, raw_deletes, raw_memories, raw_tasks_add, raw_tasks_update)
+    ):
+        raise LLMError(f"Invalid memory updates payload: {structured!r}")
 
-    upserts: list[tuple[str, str]] = []
+    facts_upsert: list[tuple[str, str]] = []
     for item in raw_upserts:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or not isinstance(item.get("key"), str) or not isinstance(item.get("value"), str):
             raise LLMError(f"Invalid fact upsert entry: {item!r}")
-        key = item.get("key")
-        value = item.get("value")
-        if not isinstance(key, str) or not isinstance(value, str):
-            raise LLMError(f"Invalid fact upsert entry: {item!r}")
-        upserts.append((key, value))
+        facts_upsert.append((item["key"], item["value"]))
 
-    deletes: list[str] = []
+    facts_delete: list[str] = []
     for key in raw_deletes:
         if not isinstance(key, str):
             raise LLMError(f"Invalid fact delete entry: {key!r}")
-        deletes.append(key)
+        facts_delete.append(key)
 
-    return FactChanges(upsert=upserts, delete=deletes)
+    memories_add: list[NewMemory] = []
+    for item in raw_memories:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("topic"), str)
+            or not isinstance(item.get("summary"), str)
+            or not isinstance(item.get("tags"), list)
+            or not all(isinstance(t, str) for t in item["tags"])
+        ):
+            raise LLMError(f"Invalid memory entry: {item!r}")
+        memories_add.append(
+            NewMemory(topic=item["topic"], summary=item["summary"], tags=item["tags"])
+        )
+
+    tasks_add: list[NewTask] = []
+    for item in raw_tasks_add:
+        if not isinstance(item, dict) or not isinstance(item.get("description"), str):
+            raise LLMError(f"Invalid task add entry: {item!r}")
+        tasks_add.append(
+            NewTask(
+                description=item["description"],
+                person=_opt_str(item.get("person"), "person"),
+                source_app=_opt_str(item.get("source_app"), "source_app"),
+                due_at=_opt_str(item.get("due_at"), "due_at"),
+            )
+        )
+
+    tasks_update: list[TaskUpdate] = []
+    for item in raw_tasks_update:
+        if not isinstance(item, dict) or isinstance(item.get("id"), bool) or not isinstance(item.get("id"), int):
+            raise LLMError(f"Invalid task update entry: {item!r}")
+        tasks_update.append(
+            TaskUpdate(
+                id=item["id"],
+                status=_opt_str(item.get("status"), "status"),
+                description=_opt_str(item.get("description"), "description"),
+                due_at=_opt_str(item.get("due_at"), "due_at"),
+            )
+        )
+
+    return MemoryUpdates(
+        facts_upsert=facts_upsert,
+        facts_delete=facts_delete,
+        memories_add=memories_add,
+        tasks_add=tasks_add,
+        tasks_update=tasks_update,
+    )

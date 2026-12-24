@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -11,23 +12,35 @@ from fastapi.testclient import TestClient
 import llm
 import main
 from llm import (
-    FactChanges,
     KovaReply,
     LLMError,
     LLMTimeoutError,
+    MemoryUpdates,
     build_prompt,
 )
 from memory import (
     EVENT_LIMIT,
     Event,
     Fact,
-    apply_fact_changes,
+    Memory,
+    NewMemory,
+    NewTask,
+    Task,
+    TaskUpdate,
+    apply_memory_updates,
     list_facts,
+    list_memories,
+    list_tasks,
     recent_events,
     record_exchange,
+    search_memories,
 )
 
 client = TestClient(main.app)
+
+
+def _empty_updates() -> MemoryUpdates:
+    return MemoryUpdates([], [], [], [], [])
 
 
 @pytest.fixture(autouse=True)
@@ -35,10 +48,10 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     db_path = tmp_path / "brain.db"
     monkeypatch.setattr(main, "DB_PATH", db_path)
 
-    async def noop_extract(*args, **kwargs) -> FactChanges:
-        return FactChanges(upsert=[], delete=[])
+    async def noop_extract(*args, **kwargs) -> MemoryUpdates:
+        return _empty_updates()
 
-    monkeypatch.setattr(main, "extract_facts", noop_extract)
+    monkeypatch.setattr(main, "extract_memory_updates", noop_extract)
     return db_path
 
 
@@ -51,11 +64,15 @@ def test_health() -> None:
 
 
 def test_ask_returns_spoken_reply(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+    async def fake_ask(
+        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
+    ) -> KovaReply:
         assert text == "What is 2 + 2?"
         assert source == "pc"
         assert history == []
         assert facts == []
+        assert tasks == []
+        assert memories == []
         return KovaReply(speech="Four.", subtitle="4")
 
     monkeypatch.setattr(main, "ask_kova", fake_ask)
@@ -66,7 +83,9 @@ def test_ask_returns_spoken_reply(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_ask_returns_silent_reply(monkeypatch: pytest.MonkeyPatch, isolated_env: Path) -> None:
-    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+    async def fake_ask(
+        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
+    ) -> KovaReply:
         return KovaReply(speech=None, subtitle="Music paused")
 
     monkeypatch.setattr(main, "ask_kova", fake_ask)
@@ -90,7 +109,9 @@ def test_ask_rejects_blank_text() -> None:
 def test_ask_handles_llm_error_without_saving(
     monkeypatch: pytest.MonkeyPatch, isolated_env: Path
 ) -> None:
-    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+    async def fake_ask(
+        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
+    ) -> KovaReply:
         raise LLMError("agy failed")
 
     monkeypatch.setattr(main, "ask_kova", fake_ask)
@@ -104,7 +125,9 @@ def test_ask_handles_llm_error_without_saving(
 def test_ask_handles_llm_timeout_without_saving(
     monkeypatch: pytest.MonkeyPatch, isolated_env: Path
 ) -> None:
-    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+    async def fake_ask(
+        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
+    ) -> KovaReply:
         raise LLMTimeoutError("timed out")
 
     monkeypatch.setattr(main, "ask_kova", fake_ask)
@@ -120,7 +143,9 @@ def test_ask_shares_context_across_devices(
 ) -> None:
     seen_histories: list[list[Event]] = []
 
-    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+    async def fake_ask(
+        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
+    ) -> KovaReply:
         seen_histories.append(list(history))
         if source == "phone":
             return KovaReply(speech="Got it, mechanical keyboard for Sami.", subtitle="Noted Sami's gift")
@@ -160,9 +185,8 @@ def test_events_rolling_window_caps_at_limit(isolated_env: Path) -> None:
 
 
 def test_facts_upsert_update_and_delete(isolated_env: Path) -> None:
-    apply_fact_changes(
-        [("Sami Birthday Gift", "Mechanical keyboard"), ("user_dog", "Milo")],
-        [],
+    apply_memory_updates(
+        fact_upserts=[("Sami Birthday Gift", "Mechanical keyboard"), ("user_dog", "Milo")],
         db_path=isolated_env,
     )
     assert [(f.key, f.value) for f in list_facts(db_path=isolated_env)] == [
@@ -170,9 +194,9 @@ def test_facts_upsert_update_and_delete(isolated_env: Path) -> None:
         ("user_dog", "Milo"),
     ]
 
-    apply_fact_changes(
-        [("sami_birthday_gift", "Noise-canceling headphones")],
-        ["user_dog"],
+    apply_memory_updates(
+        fact_upserts=[("sami_birthday_gift", "Noise-canceling headphones")],
+        fact_deletes=["user_dog"],
         db_path=isolated_env,
     )
     assert [(f.key, f.value) for f in list_facts(db_path=isolated_env)] == [
@@ -180,51 +204,178 @@ def test_facts_upsert_update_and_delete(isolated_env: Path) -> None:
     ]
 
 
-def test_background_fact_pass_learns_updates_and_injects_facts(
+def test_memories_fts5_search_stemming_ranking_and_safety(isolated_env: Path) -> None:
+    apply_memory_updates(
+        memories_add=[
+            NewMemory(
+                topic="Sami birthday gift brainstorm",
+                summary="Decided on noise-canceling headphones for Sami instead of a keyboard.",
+                tags=["sami", "birthday", "gift", "present", "headphones", "shopping"],
+            ),
+            NewMemory(
+                topic="Weekend camping checklist",
+                summary="Need tent stakes, stove fuel, and warm sleeping bags.",
+                tags=["camping", "outdoors", "gear", "weekend", "trip"],
+            ),
+        ],
+        db_path=isolated_env,
+    )
+
+    assert len(list_memories(db_path=isolated_env)) == 2
+
+    # Porter stemming ("gifts" -> "gift") + punctuation/FTS5 operators stay safe.
+    hits = search_memories("What gifts did I pick for Sami's birthday? (AND OR NOT -foo:bar)", db_path=isolated_env)
+    assert len(hits) == 1
+    assert hits[0].topic == "Sami birthday gift brainstorm"
+
+    # Stopword-only or punctuation-only query returns empty without error.
+    assert search_memories("What is that?!", db_path=isolated_env) == []
+
+
+def test_tasks_create_update_and_filter(isolated_env: Path) -> None:
+    apply_memory_updates(
+        tasks_add=[
+            NewTask(
+                description="Send PDF notes",
+                person="Sami",
+                source_app="whatsapp",
+                due_at="tonight 9pm",
+                reply_handle="wa:thread-1",
+            ),
+            NewTask(description="Pay electricity bill", due_at="Friday"),
+        ],
+        db_path=isolated_env,
+    )
+
+    open_tasks = list_tasks(status="open", db_path=isolated_env)
+    assert len(open_tasks) == 2
+    assert open_tasks[0].person == "Sami"
+    assert open_tasks[0].source_app == "whatsapp"
+    assert open_tasks[0].reply_handle == "wa:thread-1"
+
+    # Mark first done, update second's due date; invalid status is ignored safely.
+    apply_memory_updates(
+        tasks_update=[
+            TaskUpdate(id=open_tasks[0].id, status="done"),
+            TaskUpdate(id=open_tasks[1].id, status="bogus_status", due_at="Monday"),
+        ],
+        db_path=isolated_env,
+    )
+
+    remaining = list_tasks(status="open", db_path=isolated_env)
+    assert [(t.id, t.description, t.due_at, t.status) for t in remaining] == [
+        (open_tasks[1].id, "Pay electricity bill", "Monday", "open")
+    ]
+    all_tasks = list_tasks(status=None, db_path=isolated_env)
+    assert [(t.description, t.status) for t in all_tasks] == [
+        ("Send PDF notes", "done"),
+        ("Pay electricity bill", "open"),
+    ]
+
+
+def test_single_background_pass_updates_all_stores_and_injects_context(
     monkeypatch: pytest.MonkeyPatch, isolated_env: Path
 ) -> None:
-    seen_facts: list[list[tuple[str, str]]] = []
+    extract_calls = 0
+    seen_context: list[dict[str, object]] = []
 
-    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
-        seen_facts.append([(f.key, f.value) for f in facts])
+    async def fake_ask(
+        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
+    ) -> KovaReply:
+        seen_context.append(
+            {
+                "facts": [(f.key, f.value) for f in facts],
+                "tasks": [(t.id, t.description, t.status) for t in tasks],
+                "memories": [m.topic for m in memories],
+            }
+        )
         return KovaReply(speech="Got it.", subtitle="Noted")
 
-    async def fake_extract(user_text: str, assistant_text: str, *, source="cli", facts=(), history=()) -> FactChanges:
-        if "keyboard" in user_text:
-            return FactChanges(upsert=[("sami_birthday_gift", "Mechanical keyboard")], delete=[])
-        if "headphones" in user_text:
-            assert any(f.key == "sami_birthday_gift" for f in facts)
-            return FactChanges(upsert=[("sami_birthday_gift", "Headphones")], delete=[])
-        return FactChanges(upsert=[], delete=[])
+    async def fake_extract(
+        user_text: str, assistant_text: str, *, source="cli", facts=(), tasks=(), history=()
+    ) -> MemoryUpdates:
+        nonlocal extract_calls
+        extract_calls += 1
+        if "PDF notes" in user_text:
+            return MemoryUpdates(
+                facts_upsert=[("sami_class", "Distributed Systems")],
+                facts_delete=[],
+                memories_add=[
+                    NewMemory(
+                        topic="Sami study notes request",
+                        summary="Sami asked for the Distributed Systems PDF lecture notes before 9pm.",
+                        tags=["sami", "pdf", "notes", "study", "lecture", "class"],
+                    )
+                ],
+                tasks_add=[
+                    NewTask(
+                        description="Send PDF notes to Sami",
+                        person="Sami",
+                        source_app="whatsapp",
+                        due_at="9pm",
+                    )
+                ],
+                tasks_update=[],
+            )
+        if "sent the notes" in user_text:
+            assert len(tasks) == 1
+            return MemoryUpdates(
+                facts_upsert=[],
+                facts_delete=[],
+                memories_add=[],
+                tasks_add=[],
+                tasks_update=[TaskUpdate(id=tasks[0].id, status="done")],
+            )
+        return _empty_updates()
 
     monkeypatch.setattr(main, "ask_kova", fake_ask)
-    monkeypatch.setattr(main, "extract_facts", fake_extract)
+    monkeypatch.setattr(main, "extract_memory_updates", fake_extract)
 
-    assert client.post("/ask", json={"text": "Sami's gift is a keyboard", "source": "phone"}).status_code == 200
-    assert client.post("/ask", json={"text": "Actually make it headphones", "source": "pc"}).status_code == 200
-    assert client.post("/ask", json={"text": "What am I getting Sami?", "source": "pc"}).status_code == 200
+    assert (
+        client.post(
+            "/ask",
+            json={"text": "Sami asked on WhatsApp for our Distributed Systems PDF notes by 9pm", "source": "phone"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/ask",
+            json={"text": "I just sent the notes to Sami", "source": "pc"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/ask",
+            json={"text": "Any open tasks left?", "source": "pc"},
+        ).status_code
+        == 200
+    )
 
-    assert seen_facts == [
-        [],
-        [("sami_birthday_gift", "Mechanical keyboard")],
-        [("sami_birthday_gift", "Headphones")],
-    ]
-    assert [(f.key, f.value) for f in list_facts(db_path=isolated_env)] == [
-        ("sami_birthday_gift", "Headphones"),
-    ]
+    assert extract_calls == 3  # Strictly one background pass per turn.
+    assert seen_context[0] == {"facts": [], "tasks": [], "memories": []}
+    assert seen_context[1] == {
+        "facts": [("sami_class", "Distributed Systems")],
+        "tasks": [(1, "Send PDF notes to Sami", "open")],
+        "memories": ["Sami study notes request"],
+    }
+    assert seen_context[2]["tasks"] == []
 
 
-def test_background_fact_error_does_not_fail_ask(
+def test_background_memory_error_does_not_fail_ask(
     monkeypatch: pytest.MonkeyPatch, isolated_env: Path
 ) -> None:
-    async def fake_ask(text: str, *, source: str = "cli", history=(), facts=()) -> KovaReply:
+    async def fake_ask(
+        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
+    ) -> KovaReply:
         return KovaReply(speech="All good.", subtitle="OK")
 
-    async def failing_extract(*args, **kwargs) -> FactChanges:
+    async def failing_extract(*args, **kwargs) -> MemoryUpdates:
         raise LLMError("extractor blew up")
 
     monkeypatch.setattr(main, "ask_kova", fake_ask)
-    monkeypatch.setattr(main, "extract_facts", failing_extract)
+    monkeypatch.setattr(main, "extract_memory_updates", failing_extract)
 
     response = client.post("/ask", json={"text": "Remember my favorite color is green"})
     assert response.status_code == 200
@@ -232,17 +383,24 @@ def test_background_fact_error_does_not_fail_ask(
     assert list_facts(db_path=isolated_env) == []
 
 
-def test_build_prompt_includes_facts_and_recent_context() -> None:
+def test_build_prompt_includes_facts_tasks_memories_and_events() -> None:
     facts = [Fact("sami_birthday_gift", "Headphones", "2026-12-25T00:00:00Z")]
+    tasks = [
+        Task(1, "Sami", "whatsapp", "Send PDF notes", "9pm", "open", None, "2026-12-25T00:00:00Z", "2026-12-25T00:00:00Z")
+    ]
+    memories = [
+        Memory(1, "Sami gift idea", "Picked noise-canceling headphones.", "sami gift", "2026-12-25T00:00:00Z")
+    ]
     history = [
         Event(1, "user", "phone", "Sami likes tea", "2026-12-25T00:00:00Z"),
         Event(2, "assistant", "phone", "Got it.", "2026-12-25T00:00:01Z"),
     ]
-    prompt = build_prompt("What does Sami like?", "pc", history, facts)
+    prompt = build_prompt("What do I owe Sami?", "pc", history, facts, tasks, memories)
     assert "Known facts about the user:\n- sami_birthday_gift: Headphones" in prompt
+    assert "Open tasks & reminders:\n- [#1] Send PDF notes (person: Sami, via: whatsapp, due: 9pm)" in prompt
+    assert "Relevant past memories:\n- [2026-12-25] Sami gift idea: Picked noise-canceling headphones." in prompt
     assert "[2026-12-25T00:00:00Z | phone] User: Sami likes tea" in prompt
-    assert "[2026-12-25T00:00:01Z | phone] Kova: Got it." in prompt
-    assert "Current message:\nDevice: pc\nUser: What does Sami like?" in prompt
+    assert "Current message:\nDevice: pc\nUser: What do I owe Sami?" in prompt
 
 
 def test_agy_runs_in_isolated_temp_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -274,25 +432,61 @@ def test_agy_runs_in_isolated_temp_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
     assert repo_root not in cwd.parents and cwd != repo_root
 
 
-def test_extract_facts_parses_structured_output(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_extract_memory_updates_parses_structured_output(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_run_agy(prompt: str, schema: dict, *, model: str, timeout: float) -> dict:
         assert "sami_birthday_gift" in prompt
+        assert "[#3] Send PDF notes" in prompt
         return {
-            "upsert": [{"key": "sami_birthday_gift", "value": "Headphones"}],
-            "delete": ["old_key"],
+            "facts_upsert": [{"key": "sami_birthday_gift", "value": "Headphones"}],
+            "facts_delete": ["old_key"],
+            "memories_add": [
+                {"topic": "Gift switch", "summary": "Switched to headphones.", "tags": ["gift", "headphones"]}
+            ],
+            "tasks_add": [
+                {"person": None, "source_app": None, "description": "Order headphones", "due_at": "Friday"}
+            ],
+            "tasks_update": [
+                {"id": 3, "status": "done", "description": None, "due_at": None}
+            ],
         }
 
     monkeypatch.setattr(llm, "_run_agy", fake_run_agy)
 
-    changes = asyncio.run(
-        llm.extract_facts(
-            "Actually getting Sami headphones",
+    updates = asyncio.run(
+        llm.extract_memory_updates(
+            "Sent the PDF notes; switching Sami's gift to headphones and remind me to order them Friday",
             "Got it.",
             source="pc",
             facts=[Fact("sami_birthday_gift", "Keyboard", "2026-12-25T00:00:00Z")],
+            tasks=[Task(3, "Sami", "whatsapp", "Send PDF notes", "9pm", "open", None, "2026-12-25T00:00:00Z", "2026-12-25T00:00:00Z")],
         )
     )
-    assert changes == FactChanges(
-        upsert=[("sami_birthday_gift", "Headphones")],
-        delete=["old_key"],
+    assert updates == MemoryUpdates(
+        facts_upsert=[("sami_birthday_gift", "Headphones")],
+        facts_delete=["old_key"],
+        memories_add=[NewMemory("Gift switch", "Switched to headphones.", ["gift", "headphones"])],
+        tasks_add=[NewTask(description="Order headphones", person=None, source_app=None, due_at="Friday")],
+        tasks_update=[TaskUpdate(id=3, status="done", description=None, due_at=None)],
     )
+
+
+def test_upgrades_existing_db_with_events_and_facts(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, source TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE facts (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO facts (key, value, updated_at) VALUES ('user_dog', 'Milo', '2026-12-25T00:00:00Z');
+        """
+    )
+    conn.close()
+
+    apply_memory_updates(
+        memories_add=[NewMemory("Vet visit", "Milo has annual shots next month.", ["milo", "vet", "dog"])],
+        tasks_add=[NewTask(description="Book Milo vet appointment")],
+        db_path=db_path,
+    )
+    assert [(f.key, f.value) for f in list_facts(db_path=db_path)] == [("user_dog", "Milo")]
+    assert len(search_memories("Milo vet", db_path=db_path)) == 1
+    assert len(list_tasks(db_path=db_path)) == 1
