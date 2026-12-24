@@ -4,6 +4,8 @@ import asyncio
 import json
 import sqlite3
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,14 @@ from fastapi.testclient import TestClient
 
 import llm
 import main
+from devices.mcp_bridge import (
+    MCPBridge,
+    MCPError,
+    MCPTool,
+    MCPToolResult,
+    format_tools_for_prompt,
+    parse_mcp_response,
+)
 from llm import (
     KovaReply,
     LLMError,
@@ -47,6 +57,7 @@ def _empty_updates() -> MemoryUpdates:
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     db_path = tmp_path / "brain.db"
     monkeypatch.setattr(main, "DB_PATH", db_path)
+    monkeypatch.setattr(main, "PC_BRIDGE", None)
 
     async def noop_extract(*args, **kwargs) -> MemoryUpdates:
         return _empty_updates()
@@ -64,15 +75,15 @@ def test_health() -> None:
 
 
 def test_ask_returns_spoken_reply(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_ask(
-        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
-    ) -> KovaReply:
+    async def fake_ask(text: str, *, source: str = "cli", **kwargs) -> KovaReply:
         assert text == "What is 2 + 2?"
         assert source == "pc"
-        assert history == []
-        assert facts == []
-        assert tasks == []
-        assert memories == []
+        assert kwargs["history"] == []
+        assert kwargs["facts"] == []
+        assert kwargs["tasks"] == []
+        assert kwargs["memories"] == []
+        assert kwargs["tools"] == []
+        assert kwargs["pc_status"] is None
         return KovaReply(speech="Four.", subtitle="4")
 
     monkeypatch.setattr(main, "ask_kova", fake_ask)
@@ -83,9 +94,7 @@ def test_ask_returns_spoken_reply(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_ask_returns_silent_reply(monkeypatch: pytest.MonkeyPatch, isolated_env: Path) -> None:
-    async def fake_ask(
-        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
-    ) -> KovaReply:
+    async def fake_ask(text: str, *, source: str = "cli", **kwargs) -> KovaReply:
         return KovaReply(speech=None, subtitle="Music paused")
 
     monkeypatch.setattr(main, "ask_kova", fake_ask)
@@ -109,9 +118,7 @@ def test_ask_rejects_blank_text() -> None:
 def test_ask_handles_llm_error_without_saving(
     monkeypatch: pytest.MonkeyPatch, isolated_env: Path
 ) -> None:
-    async def fake_ask(
-        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
-    ) -> KovaReply:
+    async def fake_ask(text: str, *, source: str = "cli", **kwargs) -> KovaReply:
         raise LLMError("agy failed")
 
     monkeypatch.setattr(main, "ask_kova", fake_ask)
@@ -125,9 +132,7 @@ def test_ask_handles_llm_error_without_saving(
 def test_ask_handles_llm_timeout_without_saving(
     monkeypatch: pytest.MonkeyPatch, isolated_env: Path
 ) -> None:
-    async def fake_ask(
-        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
-    ) -> KovaReply:
+    async def fake_ask(text: str, *, source: str = "cli", **kwargs) -> KovaReply:
         raise LLMTimeoutError("timed out")
 
     monkeypatch.setattr(main, "ask_kova", fake_ask)
@@ -143,10 +148,8 @@ def test_ask_shares_context_across_devices(
 ) -> None:
     seen_histories: list[list[Event]] = []
 
-    async def fake_ask(
-        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
-    ) -> KovaReply:
-        seen_histories.append(list(history))
+    async def fake_ask(text: str, *, source: str = "cli", **kwargs) -> KovaReply:
+        seen_histories.append(list(kwargs["history"]))
         if source == "phone":
             return KovaReply(speech="Got it, mechanical keyboard for Sami.", subtitle="Noted Sami's gift")
         return KovaReply(speech="A mechanical keyboard.", subtitle="Sami's gift")
@@ -223,12 +226,9 @@ def test_memories_fts5_search_stemming_ranking_and_safety(isolated_env: Path) ->
 
     assert len(list_memories(db_path=isolated_env)) == 2
 
-    # Porter stemming ("gifts" -> "gift") + punctuation/FTS5 operators stay safe.
     hits = search_memories("What gifts did I pick for Sami's birthday? (AND OR NOT -foo:bar)", db_path=isolated_env)
     assert len(hits) == 1
     assert hits[0].topic == "Sami birthday gift brainstorm"
-
-    # Stopword-only or punctuation-only query returns empty without error.
     assert search_memories("What is that?!", db_path=isolated_env) == []
 
 
@@ -253,7 +253,6 @@ def test_tasks_create_update_and_filter(isolated_env: Path) -> None:
     assert open_tasks[0].source_app == "whatsapp"
     assert open_tasks[0].reply_handle == "wa:thread-1"
 
-    # Mark first done, update second's due date; invalid status is ignored safely.
     apply_memory_updates(
         tasks_update=[
             TaskUpdate(id=open_tasks[0].id, status="done"),
@@ -279,14 +278,12 @@ def test_single_background_pass_updates_all_stores_and_injects_context(
     extract_calls = 0
     seen_context: list[dict[str, object]] = []
 
-    async def fake_ask(
-        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
-    ) -> KovaReply:
+    async def fake_ask(text: str, *, source: str = "cli", **kwargs) -> KovaReply:
         seen_context.append(
             {
-                "facts": [(f.key, f.value) for f in facts],
-                "tasks": [(t.id, t.description, t.status) for t in tasks],
-                "memories": [m.topic for m in memories],
+                "facts": [(f.key, f.value) for f in kwargs["facts"]],
+                "tasks": [(t.id, t.description, t.status) for t in kwargs["tasks"]],
+                "memories": [m.topic for m in kwargs["memories"]],
             }
         )
         return KovaReply(speech="Got it.", subtitle="Noted")
@@ -353,7 +350,7 @@ def test_single_background_pass_updates_all_stores_and_injects_context(
         == 200
     )
 
-    assert extract_calls == 3  # Strictly one background pass per turn.
+    assert extract_calls == 3
     assert seen_context[0] == {"facts": [], "tasks": [], "memories": []}
     assert seen_context[1] == {
         "facts": [("sami_class", "Distributed Systems")],
@@ -366,9 +363,7 @@ def test_single_background_pass_updates_all_stores_and_injects_context(
 def test_background_memory_error_does_not_fail_ask(
     monkeypatch: pytest.MonkeyPatch, isolated_env: Path
 ) -> None:
-    async def fake_ask(
-        text: str, *, source: str = "cli", history=(), facts=(), tasks=(), memories=()
-    ) -> KovaReply:
+    async def fake_ask(text: str, *, source: str = "cli", **kwargs) -> KovaReply:
         return KovaReply(speech="All good.", subtitle="OK")
 
     async def failing_extract(*args, **kwargs) -> MemoryUpdates:
@@ -490,3 +485,189 @@ def test_upgrades_existing_db_with_events_and_facts(tmp_path: Path) -> None:
     assert [(f.key, f.value) for f in list_facts(db_path=db_path)] == [("user_dog", "Milo")]
     assert len(search_memories("Milo vet", db_path=db_path)) == 1
     assert len(list_tasks(db_path=db_path)) == 1
+
+
+def test_mcp_bridge_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KOVA_PC_MCP_URL", raising=False)
+    monkeypatch.delenv("KOVA_PC_MCP_TOKEN", raising=False)
+    assert MCPBridge.from_env() is None
+
+    monkeypatch.setenv("KOVA_PC_MCP_URL", "http://127.0.0.1:9999/mcp")
+    monkeypatch.setenv("KOVA_PC_MCP_TOKEN", "secret-test-token")
+    bridge = MCPBridge.from_env()
+    assert bridge is not None
+    assert bridge.url == "http://127.0.0.1:9999/mcp"
+    assert bridge.token == "secret-test-token"
+
+
+def test_parse_mcp_sse_and_json_and_errors() -> None:
+    sse_body = 'event: message\r\ndata: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\r\n\r\n'
+    assert parse_mcp_response(sse_body, "text/event-stream", 1) == {"tools": []}
+
+    json_body = '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"ok"}]}}'
+    assert parse_mcp_response(json_body, "application/json", 2) == {
+        "content": [{"type": "text", "text": "ok"}]
+    }
+
+    err_body = 'event: message\ndata: {"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"not found"}}\n\n'
+    with pytest.raises(MCPError, match="not found"):
+        parse_mcp_response(err_body, "text/event-stream", 3)
+
+
+def test_mcp_bridge_streamable_http_roundtrip_and_auth() -> None:
+    requests_seen: list[dict] = []
+
+    class FakeMCPHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_POST(self) -> None:
+            auth = self.headers.get("Authorization")
+            accept = self.headers.get("Accept", "")
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            requests_seen.append({"auth": auth, "accept": accept, "req": req})
+
+            if auth != "Bearer test-secret":
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b"Unauthorized")
+                return
+
+            if req["method"] == "tools/list":
+                result = {
+                    "tools": [
+                        {
+                            "name": "PowerShell",
+                            "description": "Execute PowerShell commands. More details.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"command": {"type": "string"}},
+                                "required": ["command"],
+                            },
+                        }
+                    ]
+                }
+            else:
+                result = {
+                    "content": [
+                        {"type": "text", "text": "FreeGB: 142.5"},
+                        {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+                    ],
+                    "isError": False,
+                }
+
+            sse = f"event: message\ndata: {json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result})}\n\n"
+            body = sse.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), FakeMCPHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        bridge = MCPBridge(f"http://127.0.0.1:{port}/mcp", token="test-secret")
+        tools = asyncio.run(bridge.list_tools())
+        assert len(tools) == 1
+        assert tools[0].name == "PowerShell"
+        assert "PowerShell(command: string [required]): Execute PowerShell commands." in format_tools_for_prompt(tools)
+
+        # Second call hits cache (no extra HTTP request).
+        assert len(asyncio.run(bridge.list_tools())) == 1
+        assert len(requests_seen) == 1
+        assert "application/json" in requests_seen[0]["accept"]
+        assert "text/event-stream" in requests_seen[0]["accept"]
+
+        res = asyncio.run(bridge.call_tool("PowerShell", {"command": "Get-PSDrive D"}))
+        assert res == MCPToolResult(text="FreeGB: 142.5\n[image omitted: image/png]", is_error=False)
+        assert len(requests_seen) == 2
+
+        bad_bridge = MCPBridge(f"http://127.0.0.1:{port}/mcp", token="wrong")
+        with pytest.raises(MCPError, match="HTTP 401"):
+            asyncio.run(bad_bridge.list_tools())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ask_executes_pc_tool_and_replies(monkeypatch: pytest.MonkeyPatch) -> None:
+    tool_calls: list[tuple[str, dict]] = []
+
+    class FakeBridge:
+        async def list_tools(self) -> list[MCPTool]:
+            return [
+                MCPTool(
+                    name="PowerShell",
+                    description="Run PowerShell.",
+                    input_schema={
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"],
+                    },
+                )
+            ]
+
+        async def call_tool(self, name: str, arguments: dict) -> MCPToolResult:
+            tool_calls.append((name, arguments))
+            return MCPToolResult(text="FreeGB: 142.5", is_error=False)
+
+    step = 0
+
+    async def fake_run_agy(prompt: str, schema: dict, *, model: str, timeout: float) -> dict:
+        nonlocal step
+        step += 1
+        if step == 1:
+            assert "Windows PC tools (online):" in prompt
+            assert "PowerShell(command: string [required])" in prompt
+            return {
+                "speech": None,
+                "subtitle": "Checking D: drive",
+                "tool_call": {
+                    "name": "PowerShell",
+                    "arguments_json": json.dumps({"command": "Get-PSDrive D"}),
+                },
+            }
+        assert "FreeGB: 142.5" in prompt
+        return {
+            "speech": "You have 142.5 gigabytes free on D drive.",
+            "subtitle": "D: drive 142.5 GB free",
+            "tool_call": None,
+        }
+
+    monkeypatch.setattr(main, "PC_BRIDGE", FakeBridge())
+    monkeypatch.setattr(llm, "_run_agy", fake_run_agy)
+
+    response = client.post("/ask", json={"text": "Check free space on D: drive", "source": "phone"})
+    assert response.status_code == 200
+    assert response.json() == {
+        "speech": "You have 142.5 gigabytes free on D drive.",
+        "subtitle": "D: drive 142.5 GB free",
+    }
+    assert tool_calls == [("PowerShell", {"command": "Get-PSDrive D"})]
+
+
+def test_ask_handles_offline_pc_gracefully(monkeypatch: pytest.MonkeyPatch) -> None:
+    class OfflineBridge:
+        async def list_tools(self) -> list[MCPTool]:
+            raise MCPError("connection refused")
+
+        async def call_tool(self, name: str, arguments: dict) -> MCPToolResult:
+            raise AssertionError("should not call tools when offline")
+
+    async def fake_run_agy(prompt: str, schema: dict, *, model: str, timeout: float) -> dict:
+        assert "Windows PC status: currently offline / unreachable." in prompt
+        return {"speech": "Your PC looks offline right now.", "subtitle": "PC offline"}
+
+    monkeypatch.setattr(main, "PC_BRIDGE", OfflineBridge())
+    monkeypatch.setattr(llm, "_run_agy", fake_run_agy)
+
+    response = client.post("/ask", json={"text": "Open Notepad", "source": "phone"})
+    assert response.status_code == 200
+    assert response.json() == {
+        "speech": "Your PC looks offline right now.",
+        "subtitle": "PC offline",
+    }

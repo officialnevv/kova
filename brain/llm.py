@@ -5,14 +5,16 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from devices.mcp_bridge import MCPError, MCPTool, MCPToolResult, format_tools_for_prompt
 from memory import Event, Fact, Memory, NewMemory, NewTask, Task, TaskUpdate
 
 DEFAULT_MODEL = os.getenv("KOVA_MODEL", "gemini-helium-low")
 DEFAULT_TIMEOUT_SECONDS = float(os.getenv("KOVA_LLM_TIMEOUT", "60"))
+MAX_TOOL_STEPS = 4
 
 RESPONSE_SCHEMA: dict = {
     "type": "object",
@@ -21,6 +23,25 @@ RESPONSE_SCHEMA: dict = {
         "subtitle": {"type": "string"},
     },
     "required": ["speech", "subtitle"],
+    "additionalProperties": False,
+}
+
+TOOL_RESPONSE_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "speech": {"type": ["string", "null"]},
+        "subtitle": {"type": "string"},
+        "tool_call": {
+            "type": ["object", "null"],
+            "properties": {
+                "name": {"type": "string"},
+                "arguments_json": {"type": "string"},
+            },
+            "required": ["name", "arguments_json"],
+            "additionalProperties": False,
+        },
+    },
+    "required": ["speech", "subtitle", "tool_call"],
     "additionalProperties": False,
 }
 
@@ -106,6 +127,15 @@ where a subtle confirmation tick is enough.
 - subtitle: A brief visual caption (2 to 8 words) summarizing your reply or action.\
 """
 
+TOOL_RULES_PROMPT = """\
+Tool-use rules:
+- If the user asks you to check or do something on their Windows PC, set `tool_call` \
+to `{"name": "<tool>", "arguments_json": "<JSON object string>"}` and leave `speech` as null.
+- Prefer fast headless tools (`PowerShell`, `App`, `FileSystem`) over GUI clicks when possible.
+- Once you have the tool result (or if no PC tool is needed), set `tool_call` to null and \
+give your final `speech` (or null for simple silent actions like opening an app) and `subtitle`.\
+"""
+
 MEMORY_EXTRACTION_PROMPT = """\
 You maintain Kova's continuous memory across three stores in one pass:
 1. facts: Durable key-value facts about the user, people, preferences, projects, \
@@ -132,6 +162,14 @@ class KovaReply:
 
 
 @dataclass(slots=True)
+class ToolTrace:
+    name: str
+    arguments: dict
+    output: str
+    is_error: bool = False
+
+
+@dataclass(slots=True)
 class MemoryUpdates:
     facts_upsert: list[tuple[str, str]]
     facts_delete: list[str]
@@ -146,6 +184,9 @@ class LLMError(RuntimeError):
 
 class LLMTimeoutError(LLMError):
     """Raised when the agy CLI does not finish within the timeout."""
+
+
+ToolCaller = Callable[[str, dict], Awaitable[MCPToolResult]]
 
 
 def _agy_cwd() -> Path:
@@ -181,6 +222,15 @@ def _format_memory(memory: Memory) -> str:
     return f"- [{date}] {memory.topic}: {memory.summary}"
 
 
+def _format_tool_trace(trace: Sequence[ToolTrace]) -> str:
+    blocks: list[str] = []
+    for step in trace:
+        status = "ERROR" if step.is_error else "OK"
+        args_str = json.dumps(step.arguments)
+        blocks.append(f"- {step.name}({args_str}) -> [{status}]\n{step.output}")
+    return "\n".join(blocks)
+
+
 def build_prompt(
     text: str,
     source: str,
@@ -188,8 +238,16 @@ def build_prompt(
     facts: Sequence[Fact] = (),
     tasks: Sequence[Task] = (),
     memories: Sequence[Memory] = (),
+    *,
+    tools: Sequence[MCPTool] = (),
+    pc_status: str | None = None,
+    tool_trace: Sequence[ToolTrace] = (),
 ) -> str:
     parts = [SYSTEM_PROMPT]
+    if tools:
+        parts.append(f"Windows PC tools (online):\n{format_tools_for_prompt(tools)}\n\n{TOOL_RULES_PROMPT}")
+    elif pc_status == "offline":
+        parts.append("Windows PC status: currently offline / unreachable.")
     if facts:
         parts.append(f"Known facts about the user:\n{_format_facts(facts)}")
     if tasks:
@@ -201,10 +259,12 @@ def build_prompt(
     if history:
         lines = "\n".join(_format_event(event) for event in history)
         parts.append(f"Recent context across devices (oldest to newest):\n{lines}")
-    if facts or tasks or memories or history:
+    if tools or pc_status or facts or tasks or memories or history or tool_trace:
         parts.append(f"Current message:\nDevice: {source}\nUser: {text}")
     else:
         parts.append(f"Device: {source}\nUser: {text}")
+    if tool_trace:
+        parts.append(f"Tool results from this turn:\n{_format_tool_trace(tool_trace)}")
     return "\n\n".join(parts)
 
 
@@ -299,6 +359,16 @@ async def _run_agy(
     return structured
 
 
+def _parse_reply(structured: dict) -> KovaReply:
+    speech = structured.get("speech")
+    subtitle = structured.get("subtitle")
+    if speech is not None and not isinstance(speech, str):
+        raise LLMError(f"Invalid speech value: {speech!r}")
+    if not isinstance(subtitle, str):
+        raise LLMError(f"Invalid subtitle value: {subtitle!r}")
+    return KovaReply(speech=speech, subtitle=subtitle)
+
+
 async def ask_kova(
     text: str,
     *,
@@ -307,20 +377,80 @@ async def ask_kova(
     facts: Sequence[Fact] = (),
     tasks: Sequence[Task] = (),
     memories: Sequence[Memory] = (),
+    tools: Sequence[MCPTool] = (),
+    pc_status: str | None = None,
+    call_tool: ToolCaller | None = None,
     model: str = DEFAULT_MODEL,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> KovaReply:
-    prompt = build_prompt(text, source, history, facts, tasks, memories)
-    structured = await _run_agy(prompt, RESPONSE_SCHEMA, model=model, timeout=timeout)
+    if not tools or call_tool is None:
+        prompt = build_prompt(
+            text, source, history, facts, tasks, memories, pc_status=pc_status
+        )
+        structured = await _run_agy(prompt, RESPONSE_SCHEMA, model=model, timeout=timeout)
+        return _parse_reply(structured)
 
-    speech = structured.get("speech")
-    subtitle = structured.get("subtitle")
-    if speech is not None and not isinstance(speech, str):
-        raise LLMError(f"Invalid speech value: {speech!r}")
-    if not isinstance(subtitle, str):
-        raise LLMError(f"Invalid subtitle value: {subtitle!r}")
+    available_names = {t.name for t in tools}
+    tool_trace: list[ToolTrace] = []
 
-    return KovaReply(speech=speech, subtitle=subtitle)
+    for _ in range(MAX_TOOL_STEPS):
+        prompt = build_prompt(
+            text,
+            source,
+            history,
+            facts,
+            tasks,
+            memories,
+            tools=tools,
+            tool_trace=tool_trace,
+        )
+        structured = await _run_agy(
+            prompt, TOOL_RESPONSE_SCHEMA, model=model, timeout=timeout
+        )
+        raw_call = structured.get("tool_call")
+        if raw_call is None:
+            return _parse_reply(structured)
+
+        if not isinstance(raw_call, dict) or not isinstance(raw_call.get("name"), str) or not isinstance(raw_call.get("arguments_json"), str):
+            raise LLMError(f"Invalid tool_call payload: {raw_call!r}")
+
+        tool_name = raw_call["name"].strip()
+        try:
+            args = json.loads(raw_call["arguments_json"] or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("arguments_json must decode to a JSON object")
+        except (json.JSONDecodeError, ValueError) as exc:
+            tool_trace.append(
+                ToolTrace(tool_name, {}, f"Invalid arguments_json: {exc}", is_error=True)
+            )
+            continue
+
+        if tool_name not in available_names:
+            tool_trace.append(
+                ToolTrace(tool_name, args, f"Unknown tool: {tool_name}", is_error=True)
+            )
+            continue
+
+        try:
+            result = await call_tool(tool_name, args)
+            tool_trace.append(
+                ToolTrace(tool_name, args, result.text, is_error=result.is_error)
+            )
+        except MCPError as exc:
+            tool_trace.append(ToolTrace(tool_name, args, str(exc), is_error=True))
+
+    # Max tool steps reached: force a final spoken/silent reply with collected results.
+    final_prompt = build_prompt(
+        text,
+        source,
+        history,
+        facts,
+        tasks,
+        memories,
+        tool_trace=tool_trace,
+    )
+    structured = await _run_agy(final_prompt, RESPONSE_SCHEMA, model=model, timeout=timeout)
+    return _parse_reply(structured)
 
 
 def _opt_str(value: object, field: str) -> str | None:
