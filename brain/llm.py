@@ -5,17 +5,14 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from devices.mcp_bridge import MCPError, MCPTool, MCPToolResult, format_tools_for_prompt
 from memory import Event, Fact, Memory, NewMemory, NewTask, Task, TaskUpdate
 
 DEFAULT_MODEL = os.getenv("KOVA_MODEL") or "gemini-helium-low"
-DEFAULT_TOOL_MODEL = os.getenv("KOVA_TOOL_MODEL") or "gemini-helium-medium"
 DEFAULT_TIMEOUT_SECONDS = float(os.getenv("KOVA_LLM_TIMEOUT", "60"))
-MAX_TOOL_STEPS = 10
 
 RESPONSE_SCHEMA: dict = {
     "type": "object",
@@ -24,25 +21,6 @@ RESPONSE_SCHEMA: dict = {
         "subtitle": {"type": "string"},
     },
     "required": ["speech", "subtitle"],
-    "additionalProperties": False,
-}
-
-TOOL_RESPONSE_SCHEMA: dict = {
-    "type": "object",
-    "properties": {
-        "speech": {"type": ["string", "null"]},
-        "subtitle": {"type": "string"},
-        "tool_call": {
-            "type": ["object", "null"],
-            "properties": {
-                "name": {"type": "string"},
-                "arguments_json": {"type": "string"},
-            },
-            "required": ["name", "arguments_json"],
-            "additionalProperties": False,
-        },
-    },
-    "required": ["speech", "subtitle", "tool_call"],
     "additionalProperties": False,
 }
 
@@ -128,18 +106,15 @@ where a subtle confirmation tick is enough.
 - subtitle: A brief visual caption (2 to 8 words) summarizing your reply or action.\
 """
 
-TOOL_RULES_PROMPT = """\
-Tool-use rules:
-- Complete the ENTIRE user request autonomously before setting `tool_call` to null. \
-Never stop after an intermediate step and never report partial progress (like "I opened X") \
-when more of the request remains — keep issuing tool calls until every part is done.
-- To run a tool, set `tool_call` to `{"name": "<tool>", "arguments_json": "<JSON object string>"}` \
-and leave `speech` as null.
-- Prefer fast headless tools (`PowerShell`, `App`, `FileSystem`) over GUI clicks, and combine \
-multi-step OS tasks into a single `PowerShell` command when possible.
-- Verify the result if needed (or retry on error) before finishing.
-- Only after the full request is completed (or if no PC tool is needed), set `tool_call` to null \
-and give your final `speech` (or null for simple silent actions like opening an app) and `subtitle`.\
+PC_TOOLS_PROMPT = """\
+Windows PC (`windows-pc` MCP) is online:
+- When the user asks to check or do something on their Windows PC, use the `windows-pc` \
+MCP tools autonomously to complete the ENTIRE user request like a resourceful human.
+- Never stop half-way or report partial progress (like "pulled it up, didn't hit play") \
+— keep going until every part of the request is finished and verified.
+- Prefer fast headless tools (`PowerShell`, `App`) when possible, and use `Snapshot` / \
+`Screenshot` + GUI tools whenever visual interaction is needed.
+- Never run local phone/Termux shell or file tools unless the user explicitly asks about their phone.\
 """
 
 MEMORY_EXTRACTION_PROMPT = """\
@@ -168,14 +143,6 @@ class KovaReply:
 
 
 @dataclass(slots=True)
-class ToolTrace:
-    name: str
-    arguments: dict
-    output: str
-    is_error: bool = False
-
-
-@dataclass(slots=True)
 class MemoryUpdates:
     facts_upsert: list[tuple[str, str]]
     facts_delete: list[str]
@@ -190,9 +157,6 @@ class LLMError(RuntimeError):
 
 class LLMTimeoutError(LLMError):
     """Raised when the agy CLI does not finish within the timeout."""
-
-
-ToolCaller = Callable[[str, dict], Awaitable[MCPToolResult]]
 
 
 def _agy_cwd() -> Path:
@@ -228,15 +192,6 @@ def _format_memory(memory: Memory) -> str:
     return f"- [{date}] {memory.topic}: {memory.summary}"
 
 
-def _format_tool_trace(trace: Sequence[ToolTrace]) -> str:
-    blocks: list[str] = []
-    for step in trace:
-        status = "ERROR" if step.is_error else "OK"
-        args_str = json.dumps(step.arguments)
-        blocks.append(f"- {step.name}({args_str}) -> [{status}]\n{step.output}")
-    return "\n".join(blocks)
-
-
 def build_prompt(
     text: str,
     source: str,
@@ -245,14 +200,12 @@ def build_prompt(
     tasks: Sequence[Task] = (),
     memories: Sequence[Memory] = (),
     *,
-    tools: Sequence[MCPTool] = (),
-    pc_status: str | None = None,
-    tool_trace: Sequence[ToolTrace] = (),
+    pc_online: bool | None = None,
 ) -> str:
     parts = [SYSTEM_PROMPT]
-    if tools:
-        parts.append(f"Windows PC tools (online):\n{format_tools_for_prompt(tools)}\n\n{TOOL_RULES_PROMPT}")
-    elif pc_status == "offline":
+    if pc_online is True:
+        parts.append(PC_TOOLS_PROMPT)
+    elif pc_online is False:
         parts.append("Windows PC status: currently offline / unreachable.")
     if facts:
         parts.append(f"Known facts about the user:\n{_format_facts(facts)}")
@@ -265,12 +218,10 @@ def build_prompt(
     if history:
         lines = "\n".join(_format_event(event) for event in history)
         parts.append(f"Recent context across devices (oldest to newest):\n{lines}")
-    if tools or pc_status or facts or tasks or memories or history or tool_trace:
+    if pc_online is not None or facts or tasks or memories or history:
         parts.append(f"Current message:\nDevice: {source}\nUser: {text}")
     else:
         parts.append(f"Device: {source}\nUser: {text}")
-    if tool_trace:
-        parts.append(f"Tool results from this turn:\n{_format_tool_trace(tool_trace)}")
     return "\n\n".join(parts)
 
 
@@ -309,12 +260,13 @@ async def _run_agy(
     *,
     model: str = DEFAULT_MODEL,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    skip_permissions: bool = False,
 ) -> dict:
     agy_bin = shutil.which("agy")
     if not agy_bin:
         raise LLMError("`agy` CLI was not found on PATH.")
 
-    proc = await asyncio.create_subprocess_exec(
+    cmd = [
         agy_bin,
         "-p",
         prompt,
@@ -325,6 +277,12 @@ async def _run_agy(
         "--json-schema",
         json.dumps(schema),
         "--disable-slash-commands",
+    ]
+    if skip_permissions:
+        cmd.append("--dangerously-skip-permissions")
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
         cwd=str(_agy_cwd()),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
@@ -383,83 +341,19 @@ async def ask_kova(
     facts: Sequence[Fact] = (),
     tasks: Sequence[Task] = (),
     memories: Sequence[Memory] = (),
-    tools: Sequence[MCPTool] = (),
-    pc_status: str | None = None,
-    call_tool: ToolCaller | None = None,
+    pc_online: bool | None = None,
     model: str = DEFAULT_MODEL,
-    tool_model: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> KovaReply:
-    if not tools or call_tool is None:
-        prompt = build_prompt(
-            text, source, history, facts, tasks, memories, pc_status=pc_status
-        )
-        structured = await _run_agy(prompt, RESPONSE_SCHEMA, model=model, timeout=timeout)
-        return _parse_reply(structured)
-
-    available_names = {t.name for t in tools}
-    tool_trace: list[ToolTrace] = []
-    escalated_model = tool_model or DEFAULT_TOOL_MODEL
-
-    for _ in range(MAX_TOOL_STEPS):
-        prompt = build_prompt(
-            text,
-            source,
-            history,
-            facts,
-            tasks,
-            memories,
-            tools=tools,
-            tool_trace=tool_trace,
-        )
-        step_model = escalated_model if tool_trace else model
-        structured = await _run_agy(
-            prompt, TOOL_RESPONSE_SCHEMA, model=step_model, timeout=timeout
-        )
-        raw_call = structured.get("tool_call")
-        if raw_call is None:
-            return _parse_reply(structured)
-
-        if not isinstance(raw_call, dict) or not isinstance(raw_call.get("name"), str) or not isinstance(raw_call.get("arguments_json"), str):
-            raise LLMError(f"Invalid tool_call payload: {raw_call!r}")
-
-        tool_name = raw_call["name"].strip()
-        try:
-            args = json.loads(raw_call["arguments_json"] or "{}")
-            if not isinstance(args, dict):
-                raise ValueError("arguments_json must decode to a JSON object")
-        except (json.JSONDecodeError, ValueError) as exc:
-            tool_trace.append(
-                ToolTrace(tool_name, {}, f"Invalid arguments_json: {exc}", is_error=True)
-            )
-            continue
-
-        if tool_name not in available_names:
-            tool_trace.append(
-                ToolTrace(tool_name, args, f"Unknown tool: {tool_name}", is_error=True)
-            )
-            continue
-
-        try:
-            result = await call_tool(tool_name, args)
-            tool_trace.append(
-                ToolTrace(tool_name, args, result.text, is_error=result.is_error)
-            )
-        except MCPError as exc:
-            tool_trace.append(ToolTrace(tool_name, args, str(exc), is_error=True))
-
-    # Max tool steps reached: force a final spoken/silent reply with collected results.
-    final_prompt = build_prompt(
-        text,
-        source,
-        history,
-        facts,
-        tasks,
-        memories,
-        tool_trace=tool_trace,
+    prompt = build_prompt(
+        text, source, history, facts, tasks, memories, pc_online=pc_online
     )
     structured = await _run_agy(
-        final_prompt, RESPONSE_SCHEMA, model=escalated_model, timeout=timeout
+        prompt,
+        RESPONSE_SCHEMA,
+        model=model,
+        timeout=timeout,
+        skip_permissions=bool(pc_online),
     )
     return _parse_reply(structured)
 

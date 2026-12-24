@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from pydantic import BaseModel, field_validator
 
-from devices.mcp_bridge import MCPBridge, MCPError, MCPTool
+from devices.mcp_bridge import is_pc_online, pc_mcp_url
 from llm import DEFAULT_MODEL, LLMError, LLMTimeoutError, ask_kova, extract_memory_updates
 from memory import (
     DEFAULT_DB_PATH,
@@ -24,7 +24,6 @@ from memory import (
 logger = logging.getLogger("kova.brain")
 app = FastAPI(title="Kova Brain", version="0.1.0")
 DB_PATH = DEFAULT_DB_PATH
-PC_BRIDGE = MCPBridge.from_env()
 _memory_lock = asyncio.Lock()
 
 
@@ -90,15 +89,7 @@ async def ask(request: AskRequest, background_tasks: BackgroundTasks) -> AskResp
     facts = list_facts(db_path=DB_PATH)
     tasks = list_tasks(status="open", db_path=DB_PATH)
     memories = search_memories(request.text, db_path=DB_PATH)
-
-    tools: list[MCPTool] = []
-    pc_status: str | None = None
-    if PC_BRIDGE is not None:
-        try:
-            tools = await PC_BRIDGE.list_tools()
-        except MCPError as exc:
-            logger.warning("Windows PC MCP unavailable: %s", exc)
-            pc_status = "offline"
+    pc_online = await is_pc_online() if pc_mcp_url() else None
 
     try:
         reply = await ask_kova(
@@ -108,9 +99,7 @@ async def ask(request: AskRequest, background_tasks: BackgroundTasks) -> AskResp
             facts=facts,
             tasks=tasks,
             memories=memories,
-            tools=tools,
-            pc_status=pc_status,
-            call_tool=PC_BRIDGE.call_tool if tools and PC_BRIDGE is not None else None,
+            pc_online=pc_online,
         )
     except LLMTimeoutError as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
