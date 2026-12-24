@@ -47,10 +47,10 @@ Devices communicate over the user's existing **Tailscale** network (managed by t
 Runs inside **Termux** on Android (`termux-wake-lock` + Unrestricted battery).
 - **Model:** **Gemini Helium** via `agy` CLI (`Low` effort by default for snappy, low-latency responses; escalates to `Medium`/`High` only for complex multi-step GUI control or troubleshooting).
 - **Natural Speech Output:** Every turn produces structured output (`{ "speech": null | "...", "subtitle": "...", "actions": [...] }`). Kova speaks only when a human would; simple actions stay silent with a subtle tick.
-- **"No-Chats" Continuous Memory (`brain/data/brain.db` — SQLite + `sqlite-vec`):**
+- **"No-Chats" Continuous Memory (`brain/data/brain.db` — SQLite + FTS5):**
   1. `events` — Rolling stream of the last ~25 interactions across all devices (shared immediate context).
   2. `facts` — Durable knowledge about you, people, projects, and preferences. A lightweight background pass extracts new facts and **updates/replaces** outdated ones.
-  3. `memories` — Daily/topic summaries with vector embeddings for semantic recall (*"What was that gift idea I mentioned last week?"*).
+  3. `memories` — Daily/topic summaries with Helium-generated tags/keywords indexed via SQLite FTS5 for fast recall (*"What was that gift idea I mentioned last week?"*), upgradable to `sqlite-vec` later if needed.
   4. `tasks` — Structured requests from friends and reminders (`{person, source_app, description, due_at, status, reply_handle}`).
 - **Presence & Smart Routing:** Tracks whether you're active at your Windows PC, Linux Laptop, or away on Phone—routes alerts to whichever device you're actually using.
 - **Background Connectors:** Spotify Web API (silent playback), Wake-on-LAN sender (home Wi-Fi), scheduler/watchers for multi-step flows.
