@@ -29,7 +29,7 @@ Build **bottom-up**, one small step at a time. Each tier must be understood, tes
 - [x] **1.2** Add SQLite (`brain/data/brain.db`) with the `events` rolling stream (last ~25 messages) so context persists across restarts with zero "chat threads".
 - [x] **1.3** Add `facts` table + background extraction/update pass so Kova learns durable facts about you and updates them when things change.
 - [x] **1.4** Add `memories` (SQLite FTS5 + Helium-generated tags/keywords) and `tasks` table so Kova can recall past topics and track open requests.
-- [ ] **1.5** Run `brain/` inside **Termux** on your phone (`termux-wake-lock`) and verify `/ask` works from both your phone (`localhost`) and your Windows PC over Tailscale.
+- [x] **1.5** Run `brain/` inside **Termux** on your phone (`termux-wake-lock`) and verify `/ask` works from both your phone (`localhost`) and your Windows PC over Tailscale.
 
 ---
 
