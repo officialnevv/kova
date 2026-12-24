@@ -1,0 +1,33 @@
+# Environment & Secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Python (brain / laptop-agent)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# SQLite local memory data
+brain/data/*.db
+brain/data/*.db-shm
+brain/data/*.db-wal
+
+# Rust (pc-agent)
+pc-agent/target/
+
+# Android / Gradle (android-overlay)
+android-overlay/.gradle/
+android-overlay/build/
+android-overlay/app/build/
+android-overlay/local.properties
+android-overlay/*.iml
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
