@@ -38,7 +38,7 @@ Build **bottom-up**, one small step at a time. Each tier must be understood, tes
 
 - [x] **2.1** Set up **Windows MCP** on your Windows PC and connect it to the Brain via `devices/mcp_bridge.py` (test: *"Check free space on D: drive"*, *"Open Notepad"*).
 - [x] **2.2** Add **Wake-on-LAN** (`devices/wol.py`) + Windows Auto-Login test (verify booting PC from off and auto-connecting to Brain).
-- [ ] **2.3** Build `android-overlay/` (Kotlin + Jetpack Compose, solid dark charcoal + Material You):
+- [x] **2.3** Build `android-overlay/` (Kotlin + Jetpack Compose, solid dark charcoal + Material You):
   - First-time 1-page permission onboarding (shown once).
   - Ultra-minimal, compact **Power-Button Voice Overlay** (`ACTION_ASSIST`, pure voice, no Type button) talking to `localhost` Termux Brain.
 
@@ -47,26 +47,26 @@ Build **bottom-up**, one small step at a time. Each tier must be understood, tes
 ## Tier 3 · Invisible PC Experience (Rust)
 *Goal: Shout "Hey Kova" at your PC anytime—including mid-game in Rocket League—with zero alt-tabbing.*
 
-- [ ] **3.1** Build minimal **Rust** Windows tray app with the solid dark charcoal **bottom-center floating pill** (`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST`) using Windows Accent Color.
-- [ ] **3.2** Add local **openWakeWord** (*"Hey Kova"*) + **Silero VAD** + STT/TTS + audio ducking + 6s follow-up window + `"Stop"` barge-in.
-- [ ] **3.3** Add automatic fullscreen-exclusive detection (`SHQueryUserNotificationState` → audio-only, no focus steal) + `Alt+Space` typed quick bar.
-- [ ] **3.4** Wire **silent background controls**: Spotify Web API + per-app Windows volume (`pycaw`/Win32) + PC presence reporting to Brain.
+- [x] **3.1** Build minimal **Rust** Windows tray app with the solid dark charcoal **bottom-center floating pill** (`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST`) using Windows Accent Color.
+- [x] **3.2** Add local **openWakeWord** (*"Hey Kova"*) + **Silero VAD** + STT/TTS + audio ducking + 6s follow-up window + `"Stop"` barge-in.
+- [x] **3.3** Add automatic fullscreen-exclusive detection (`SHQueryUserNotificationState` → audio-only, no focus steal) + `Alt+Space` typed quick bar.
+- [x] **3.4** Wire **silent background controls**: Spotify Web API + per-app Windows volume (`pycaw`/Win32) + PC presence reporting to Brain.
 
 ---
 
 ## Tier 4 · Social & Proactive
 *Goal: Kova quietly watches whitelisted social apps, filters noise, reminds you at the right device, and replies when you ask.*
 
-- [ ] **4.1** Add `NotificationListenerService` + social app whitelist toggles in `android-overlay/`.
-- [ ] **4.2** Add Helium (`Low`) triage in `brain/social/triage.py` (ignore memes/chatter, extract actionable friend requests into `tasks`).
-- [ ] **4.3** Wire **Direct Reply** (`brain/social/reply.py` → Android notification reply handle) so *"tell him yes"* works from both phone and PC.
-- [ ] **4.4** Add presence-aware notifications (PC corner toast when at desk, native Android notification when away) + timed reminders.
+- [x] **4.1** Add `NotificationListenerService` + social app whitelist toggles in `android-overlay/`.
+- [x] **4.2** Add Helium (`Low`) triage in `brain/social/triage.py` (ignore memes/chatter, extract actionable friend requests into `tasks`).
+- [x] **4.3** Wire **Direct Reply** (`brain/social/reply.py` → Android notification reply handle) so *"tell him yes"* works from both phone and PC.
+- [x] **4.4** Add presence-aware notifications (PC corner toast when at desk, native Android notification when away) + timed reminders.
 
 ---
 
 ## Tier 5 · Full Magic & Cross-Device
 *Goal: Chained unattended workflows and Linux laptop integration.*
 
-- [ ] **5.1** Add `laptop-agent/` (lightweight Linux MCP server) for shell, files, git status, and cross-OS clipboard sync.
-- [ ] **5.2** Build chained workflow engine (`services/scheduler.py`) for multi-step goals: `Direct Reply → Wake-on-LAN → Wait for PC online → Launch Epic/Steam game → Screen watch loop → Accept invite → Notify phone`.
-- [ ] **5.3** Polish: dynamic Helium effort escalation (`Low` → `Medium`/`High` for tricky GUI tasks), confirmation prompts for destructive actions, and daily memory consolidation.
+- [x] **5.1** Add `laptop-agent/` (lightweight Linux MCP server) for shell, files, git status, and cross-OS clipboard sync.
+- [x] **5.2** Build chained workflow engine (`services/scheduler.py`) for multi-step goals: `Direct Reply → Wake-on-LAN → Wait for PC online → Launch Epic/Steam game → Screen watch loop → Accept invite → Notify phone`.
+- [x] **5.3** Polish: dynamic Helium effort escalation (`Low` → `Medium`/`High` for tricky GUI tasks), confirmation prompts for destructive actions, and daily memory consolidation.
