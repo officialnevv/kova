@@ -12,10 +12,11 @@ venv/
 *.egg-info/
 .pytest_cache/
 
-# SQLite local memory data
+# SQLite local memory data & ephemeral screenshots
 brain/data/*.db
 brain/data/*.db-shm
 brain/data/*.db-wal
+brain/data/media/
 
 # Rust (pc-agent)
 pc-agent/target/

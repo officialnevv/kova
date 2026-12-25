@@ -25,9 +25,21 @@ RESPONSE_SCHEMA: dict = {
     "properties": {
         "speech": {"type": ["string", "null"]},
         "subtitle": {"type": "string"},
-        "action": {"type": ["string", "null"]},
+        "action": {
+            "type": ["string", "null"],
+            "enum": ["wake_pc", "screenshot_pc", "notify_phone", None],
+        },
+        "notification": {
+            "type": ["object", "null"],
+            "properties": {
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+            },
+            "required": ["title", "body"],
+            "additionalProperties": False,
+        },
     },
-    "required": ["speech", "subtitle", "action"],
+    "required": ["speech", "subtitle", "action", "notification"],
     "additionalProperties": False,
 }
 
@@ -106,12 +118,21 @@ SYSTEM_PROMPT = """\
 You are Kova, a personal, cross-device AI assistant.
 Respond like a calm, concise, natural human — never robotic or wordy.
 
+Incoming messages often come from speech-to-text and may contain phonetic typos, \
+homophones, missing punctuation, or mangled names, apps, or song titles (e.g., \
+"cover" -> "Kova", names from known facts/context, Arabic/Egyptian song names). \
+Silently infer the real intent from phonetic similarity plus known facts and recent \
+context — never ask about or comment on transcription typos.
+
 Output fields:
 - speech: A short, natural spoken reply when a human would actually speak back, \
 or null for simple silent actions (like pausing music, changing volume, or muting) \
 where a subtle confirmation tick is enough.
 - subtitle: A brief visual caption (2 to 8 words) summarizing your reply or action.
-- action: null unless an available action is explicitly listed below.\
+- action: null unless triggering `"notify_phone"` (when the user asks to send a \
+phone notification) or an available PC action listed below.
+- notification: `{"title": "...", "body": "..."}` when `action` is `"notify_phone"`, \
+otherwise null.\
 """
 
 PC_TOOLS_PROMPT = """\
@@ -122,6 +143,9 @@ MCP tools autonomously to complete the ENTIRE user request like a resourceful hu
 — keep going until every part of the request is finished and verified.
 - Prefer fast headless tools (`PowerShell`, `App`) when possible, and use `Snapshot` / \
 `Screenshot` + GUI tools whenever visual interaction is needed.
+- When the user asks to *see* what is on their PC screen (e.g., "show me what's on my \
+screen", "take a screenshot of my PC and show me"), set `action` to `"screenshot_pc"` \
+so the image is shown to them (you may also briefly describe it or give a short reply).
 - Never run local phone/Termux shell or file tools unless the user explicitly asks about their phone.\
 """
 
@@ -145,10 +169,17 @@ volume changes, or math). Return empty arrays for anything unchanged.\
 
 
 @dataclass(slots=True)
+class NotificationPayload:
+    title: str
+    body: str
+
+
+@dataclass(slots=True)
 class KovaReply:
     speech: str | None
     subtitle: str
     action: str | None = None
+    notification: NotificationPayload | None = None
 
 
 @dataclass(slots=True)
@@ -343,13 +374,33 @@ def _parse_reply(structured: dict) -> KovaReply:
     speech = structured.get("speech")
     subtitle = structured.get("subtitle")
     action = structured.get("action")
+    raw_notification = structured.get("notification")
     if speech is not None and not isinstance(speech, str):
         raise LLMError(f"Invalid speech value: {speech!r}")
     if not isinstance(subtitle, str):
         raise LLMError(f"Invalid subtitle value: {subtitle!r}")
     if action is not None and not isinstance(action, str):
         raise LLMError(f"Invalid action value: {action!r}")
-    return KovaReply(speech=speech, subtitle=subtitle, action=action)
+
+    notification: NotificationPayload | None = None
+    if raw_notification is not None:
+        if (
+            not isinstance(raw_notification, dict)
+            or not isinstance(raw_notification.get("title"), str)
+            or not isinstance(raw_notification.get("body"), str)
+        ):
+            raise LLMError(f"Invalid notification value: {raw_notification!r}")
+        notification = NotificationPayload(
+            title=raw_notification["title"],
+            body=raw_notification["body"],
+        )
+
+    return KovaReply(
+        speech=speech,
+        subtitle=subtitle,
+        action=action,
+        notification=notification,
+    )
 
 
 async def sync_pc_mcp(enabled: bool) -> None:

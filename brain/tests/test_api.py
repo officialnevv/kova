@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import socket
 import sqlite3
@@ -12,7 +13,13 @@ from fastapi.testclient import TestClient
 
 import llm
 import main
-from devices.mcp_bridge import is_pc_online, pc_mcp_url
+from devices import mcp_bridge
+from devices.mcp_bridge import (
+    MCPBridgeError,
+    capture_pc_screenshot,
+    is_pc_online,
+    pc_mcp_url,
+)
 from devices.wol import (
     WoLError,
     build_magic_packet,
@@ -24,6 +31,7 @@ from llm import (
     LLMError,
     LLMTimeoutError,
     MemoryUpdates,
+    NotificationPayload,
     build_prompt,
 )
 from memory import (
@@ -56,9 +64,13 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     db_path = tmp_path / "brain.db"
     monkeypatch.setattr(main, "DB_PATH", db_path)
     monkeypatch.setattr(llm, "_pc_mcp_enabled", None)
+    monkeypatch.setenv("KOVA_MEDIA_DIR", str(tmp_path / "media"))
     monkeypatch.delenv("KOVA_PC_MCP_URL", raising=False)
+    monkeypatch.delenv("KOVA_PC_MCP_TOKEN", raising=False)
     monkeypatch.delenv("KOVA_PC_MAC", raising=False)
     monkeypatch.delenv("KOVA_PC_BROADCAST", raising=False)
+    monkeypatch.delenv("KOVA_TTS_VOICE", raising=False)
+    monkeypatch.delenv("KOVA_TTS_RATE", raising=False)
 
     async def noop_extract(*args, **kwargs) -> MemoryUpdates:
         return _empty_updates()
@@ -90,7 +102,7 @@ def test_ask_returns_spoken_reply(monkeypatch: pytest.MonkeyPatch) -> None:
 
     response = client.post("/ask", json={"text": "What is 2 + 2?", "source": "pc"})
     assert response.status_code == 200
-    assert response.json() == {"speech": "Four.", "subtitle": "4"}
+    assert response.json() == {"speech": "Four.", "subtitle": "4", "image_url": None}
 
 
 def test_ask_returns_silent_reply(monkeypatch: pytest.MonkeyPatch, isolated_env: Path) -> None:
@@ -101,7 +113,7 @@ def test_ask_returns_silent_reply(monkeypatch: pytest.MonkeyPatch, isolated_env:
 
     response = client.post("/ask", json={"text": "pause music", "source": "pc"})
     assert response.status_code == 200
-    assert response.json() == {"speech": None, "subtitle": "Music paused"}
+    assert response.json() == {"speech": None, "subtitle": "Music paused", "image_url": None}
 
     events = recent_events(db_path=isolated_env)
     assert [(e.role, e.source, e.content) for e in events] == [
@@ -374,7 +386,7 @@ def test_background_memory_error_does_not_fail_ask(
 
     response = client.post("/ask", json={"text": "Remember my favorite color is green"})
     assert response.status_code == 200
-    assert response.json() == {"speech": "All good.", "subtitle": "OK"}
+    assert response.json() == {"speech": "All good.", "subtitle": "OK", "image_url": None}
     assert list_facts(db_path=isolated_env) == []
 
 
@@ -541,6 +553,7 @@ def test_ask_passes_skip_permissions_when_pc_online(monkeypatch: pytest.MonkeyPa
     assert response.json() == {
         "speech": "You have 142 GB free on D drive.",
         "subtitle": "D: drive 142 GB free",
+        "image_url": None,
     }
 
     args = captured["args"]
@@ -584,6 +597,7 @@ def test_ask_handles_offline_pc_without_skip_permissions(monkeypatch: pytest.Mon
     assert response.json() == {
         "speech": "Your PC looks offline right now.",
         "subtitle": "PC offline",
+        "image_url": None,
     }
 
     args = captured["args"]
@@ -683,7 +697,11 @@ def test_ask_triggers_wol_when_pc_offline(monkeypatch: pytest.MonkeyPatch) -> No
 
     response = client.post("/ask", json={"text": "Boot my PC", "source": "phone"})
     assert response.status_code == 200
-    assert response.json() == {"speech": "Waking your PC now.", "subtitle": "Waking PC"}
+    assert response.json() == {
+        "speech": "Waking your PC now.",
+        "subtitle": "Waking PC",
+        "image_url": None,
+    }
     assert wol_calls == 1
 
     args = captured["args"]
@@ -851,3 +869,292 @@ def test_sync_pc_mcp_retries_after_failed_toggle(monkeypatch: pytest.MonkeyPatch
     asyncio.run(llm.sync_pc_mcp(False))
     assert llm._pc_mcp_enabled is False
     assert len(attempts) == 2
+
+
+def test_tts_synthesizes_mp3_and_respects_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, str]] = []
+
+    class FakeCommunicate:
+        def __init__(self, text: str, *, voice: str, rate: str) -> None:
+            calls.append((text, voice, rate))
+
+        async def stream(self):
+            yield {"type": "WordBoundary", "text": "Hello"}
+            yield {"type": "audio", "data": b"ID3"}
+            yield {"type": "audio", "data": b"\x00\x01MP3"}
+
+    monkeypatch.setattr(main.edge_tts, "Communicate", FakeCommunicate)
+
+    resp = client.post("/tts", json={"text": "  Hello there  "})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "audio/mpeg"
+    assert resp.content == b"ID3\x00\x01MP3"
+    assert calls[0] == ("Hello there", "en-US-AndrewNeural", "+5%")
+
+    monkeypatch.setenv("KOVA_TTS_VOICE", "en-US-BrianNeural")
+    monkeypatch.setenv("KOVA_TTS_RATE", "+10%")
+    resp2 = client.post("/tts", json={"text": "Ready."})
+    assert resp2.status_code == 200
+    assert calls[1] == ("Ready.", "en-US-BrianNeural", "+10%")
+
+
+def test_tts_rejects_blank_and_handles_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert client.post("/tts", json={"text": "   "}).status_code == 422
+
+    class FailingCommunicate:
+        def __init__(self, text: str, *, voice: str, rate: str) -> None:
+            pass
+
+        async def stream(self):
+            raise RuntimeError("edge socket down")
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(main.edge_tts, "Communicate", FailingCommunicate)
+    resp = client.post("/tts", json={"text": "Hello"})
+    assert resp.status_code == 502
+    assert "edge socket down" in resp.json()["detail"]
+
+    class EmptyCommunicate:
+        def __init__(self, text: str, *, voice: str, rate: str) -> None:
+            pass
+
+        async def stream(self):
+            yield {"type": "WordBoundary", "text": "Hello"}
+
+    monkeypatch.setattr(main.edge_tts, "Communicate", EmptyCommunicate)
+    resp_empty = client.post("/tts", json={"text": "Hello"})
+    assert resp_empty.status_code == 502
+
+
+def test_system_prompt_includes_stt_correction_guidance() -> None:
+    prompt = build_prompt("hey cover play amr diab", "phone")
+    assert "speech-to-text" in prompt
+    assert '"cover" -> "Kova"' in prompt
+
+
+def test_capture_pc_screenshot_parses_sse_and_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_reqs: list[object] = []
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-png-data"
+    jpg_bytes = b"\xff\xd8\xff\xe0fake-jpg-data"
+
+    sse_payload = (
+        "event: message\n"
+        "data: "
+        + json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "content": [
+                        {"type": "text", "text": "captured"},
+                        {
+                            "type": "image",
+                            "mimeType": "image/png",
+                            "data": base64.b64encode(png_bytes).decode("ascii"),
+                        },
+                    ]
+                },
+            }
+        )
+        + "\n\n"
+    ).encode("utf-8")
+
+    json_payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [
+                    {
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "data": base64.b64encode(jpg_bytes).decode("ascii"),
+                    }
+                ]
+            },
+        }
+    ).encode("utf-8")
+
+    responses = iter([sse_payload, json_payload])
+
+    class FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._payload
+
+    def fake_urlopen(req, timeout: float):
+        captured_reqs.append(req)
+        return FakeResp(next(responses))
+
+    monkeypatch.setattr(mcp_bridge.urllib.request, "urlopen", fake_urlopen)
+
+    img, ext = asyncio.run(capture_pc_screenshot("http://127.0.0.1:8000/mcp", "secret-tok"))
+    assert img == png_bytes
+    assert ext == "png"
+    req0 = captured_reqs[0]
+    assert req0.get_header("Authorization") == "Bearer secret-tok"
+    assert req0.get_header("Accept") == "application/json, text/event-stream"
+    body = json.loads(req0.data.decode("utf-8"))
+    assert body == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "Screenshot", "arguments": {}},
+    }
+
+    img2, ext2 = asyncio.run(capture_pc_screenshot("http://127.0.0.1:8000/mcp", None))
+    assert img2 == jpg_bytes
+    assert ext2 == "jpg"
+    assert captured_reqs[1].get_header("Authorization") is None
+
+    with pytest.raises(MCPBridgeError):
+        asyncio.run(capture_pc_screenshot("", None))
+
+
+def test_media_endpoint_serves_valid_rejects_traversal_and_prunes(tmp_path: Path) -> None:
+    media_dir = tmp_path / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top secret", encoding="utf-8")
+
+    sample_png = b"\x89PNG\r\n\x1a\nhello"
+    saved_names = [main._save_media(sample_png, "png") for _ in range(12)]
+    remaining = sorted(p.name for p in media_dir.iterdir() if p.is_file())
+    assert len(remaining) == main.MAX_MEDIA_FILES
+    assert saved_names[-1] in remaining
+    assert saved_names[0] not in remaining
+
+    ok = client.get(f"/media/{saved_names[-1]}")
+    assert ok.status_code == 200
+    assert ok.headers["content-type"] == "image/png"
+    assert ok.content == sample_png
+
+    assert client.get("/media/missing.png").status_code == 404
+    assert client.get("/media/..%2Fsecret.txt").status_code in (400, 404)
+    assert client.get("/media/..%5Csecret.txt").status_code == 400
+    assert client.get("/media/bad..name.png").status_code == 400
+    assert client.get("/media/bad%20name.png").status_code == 400
+    with pytest.raises(main.HTTPException) as exc_info:
+        asyncio.run(main.get_media("../secret.txt"))
+    assert exc_info.value.status_code == 400
+
+
+def test_ask_screenshot_pc_saves_media_and_handles_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    png_bytes = b"\x89PNG\r\n\x1a\nscreen-shot"
+
+    async def always_online() -> bool:
+        return True
+
+    async def fake_ask(*args, **kwargs) -> KovaReply:
+        assert kwargs["pc_online"] is True
+        return KovaReply(
+            speech="Here is your desktop.",
+            subtitle="PC screenshot",
+            action="screenshot_pc",
+        )
+
+    async def fake_capture() -> tuple[bytes, str]:
+        return png_bytes, "png"
+
+    monkeypatch.setenv("KOVA_PC_MCP_URL", "http://127.0.0.1:8000/mcp")
+    monkeypatch.setattr(main, "is_pc_online", always_online)
+    monkeypatch.setattr(main, "ask_kova", fake_ask)
+    monkeypatch.setattr(main, "capture_pc_screenshot", fake_capture)
+
+    resp = client.post("/ask", json={"text": "Show me my PC screen", "source": "phone"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["speech"] == "Here is your desktop."
+    assert body["subtitle"] == "PC screenshot"
+    assert body["image_url"] is not None
+    assert body["image_url"].startswith("/media/")
+
+    img_resp = client.get(body["image_url"])
+    assert img_resp.status_code == 200
+    assert img_resp.content == png_bytes
+
+    async def failing_capture() -> tuple[bytes, str]:
+        raise MCPBridgeError("mcp timeout")
+
+    monkeypatch.setattr(main, "capture_pc_screenshot", failing_capture)
+    fail_resp = client.post("/ask", json={"text": "Show me my PC screen", "source": "phone"})
+    assert fail_resp.status_code == 200
+    fail_body = fail_resp.json()
+    assert fail_body["image_url"] is None
+    assert "Couldn't grab the screenshot" in fail_body["speech"]
+
+
+def test_notifications_queue_endpoints_and_notify_phone_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert client.post("/notifications", json={"title": "  ", "body": "hi"}).status_code == 422
+
+    created = client.post(
+        "/notifications",
+        json={"title": "Build Done", "body": "All tests passed."},
+    )
+    assert created.status_code == 200
+    n1 = created.json()
+    assert n1["title"] == "Build Done"
+    assert n1["body"] == "All tests passed."
+    assert n1["delivered"] is False
+
+    # Ask returning action="notify_phone" queues a second notification automatically.
+    class FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            payload = {
+                "status": "SUCCESS",
+                "structured_output": {
+                    "speech": "Sent a test notification.",
+                    "subtitle": "Notification queued",
+                    "action": "notify_phone",
+                    "notification": {
+                        "title": "Kova Test",
+                        "body": "Notifications are working.",
+                    },
+                },
+            }
+            return json.dumps(payload).encode("utf-8"), b""
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProc()
+
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/agy")
+    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
+
+    ask_resp = client.post("/ask", json={"text": "Send me a test notification", "source": "phone"})
+    assert ask_resp.status_code == 200
+    assert ask_resp.json() == {
+        "speech": "Sent a test notification.",
+        "subtitle": "Notification queued",
+        "image_url": None,
+    }
+
+    pending = client.get("/notifications/pending")
+    assert pending.status_code == 200
+    items = pending.json()["notifications"]
+    assert [(i["title"], i["body"], i["delivered"]) for i in items] == [
+        ("Build Done", "All tests passed.", False),
+        ("Kova Test", "Notifications are working.", False),
+    ]
+
+    ack_ok = client.post(f"/notifications/{items[0]['id']}/ack")
+    assert ack_ok.status_code == 200
+    assert ack_ok.json() == {"status": "ok", "id": items[0]["id"]}
+
+    assert client.post("/notifications/99999/ack").status_code == 404
+
+    pending_after = client.get("/notifications/pending").json()["notifications"]
+    assert [i["title"] for i in pending_after] == ["Kova Test"]

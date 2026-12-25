@@ -87,6 +87,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    delivered INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -150,6 +158,15 @@ class TaskUpdate:
     status: str | None = None
     description: str | None = None
     due_at: str | None = None
+
+
+@dataclass(slots=True)
+class Notification:
+    id: int
+    title: str
+    body: str
+    created_at: str
+    delivered: bool
 
 
 def _utc_now() -> str:
@@ -387,3 +404,60 @@ def apply_memory_updates(
                     f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?",
                     params,
                 )
+
+
+def add_notification(
+    title: str,
+    body: str,
+    *,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> Notification:
+    clean_title = title.strip()
+    clean_body = body.strip()
+    if not clean_title or not clean_body:
+        raise ValueError("notification title and body must not be empty")
+    now = _utc_now()
+    with closing(_connect(db_path)) as conn, conn:
+        cursor = conn.execute(
+            "INSERT INTO notifications (title, body, created_at, delivered) VALUES (?, ?, ?, 0)",
+            (clean_title, clean_body, now),
+        )
+        notification_id = int(cursor.lastrowid)
+    return Notification(
+        id=notification_id,
+        title=clean_title,
+        body=clean_body,
+        created_at=now,
+        delivered=False,
+    )
+
+
+def list_pending_notifications(*, db_path: Path = DEFAULT_DB_PATH) -> list[Notification]:
+    with closing(_connect(db_path)) as conn:
+        rows = conn.execute(
+            "SELECT id, title, body, created_at, delivered "
+            "FROM notifications WHERE delivered = 0 ORDER BY id ASC"
+        ).fetchall()
+    return [
+        Notification(
+            id=row["id"],
+            title=row["title"],
+            body=row["body"],
+            created_at=row["created_at"],
+            delivered=bool(row["delivered"]),
+        )
+        for row in rows
+    ]
+
+
+def ack_notification(
+    notification_id: int,
+    *,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> bool:
+    with closing(_connect(db_path)) as conn, conn:
+        cursor = conn.execute(
+            "UPDATE notifications SET delivered = 1 WHERE id = ?",
+            (notification_id,),
+        )
+    return cursor.rowcount > 0
