@@ -19,8 +19,9 @@ RESPONSE_SCHEMA: dict = {
     "properties": {
         "speech": {"type": ["string", "null"]},
         "subtitle": {"type": "string"},
+        "action": {"type": ["string", "null"]},
     },
-    "required": ["speech", "subtitle"],
+    "required": ["speech", "subtitle", "action"],
     "additionalProperties": False,
 }
 
@@ -103,7 +104,8 @@ Output fields:
 - speech: A short, natural spoken reply when a human would actually speak back, \
 or null for simple silent actions (like pausing music, changing volume, or muting) \
 where a subtle confirmation tick is enough.
-- subtitle: A brief visual caption (2 to 8 words) summarizing your reply or action.\
+- subtitle: A brief visual caption (2 to 8 words) summarizing your reply or action.
+- action: null unless an available action is explicitly listed below.\
 """
 
 PC_TOOLS_PROMPT = """\
@@ -140,6 +142,7 @@ volume changes, or math). Return empty arrays for anything unchanged.\
 class KovaReply:
     speech: str | None
     subtitle: str
+    action: str | None = None
 
 
 @dataclass(slots=True)
@@ -201,12 +204,19 @@ def build_prompt(
     memories: Sequence[Memory] = (),
     *,
     pc_online: bool | None = None,
+    can_wake: bool = False,
 ) -> str:
     parts = [SYSTEM_PROMPT]
     if pc_online is True:
         parts.append(PC_TOOLS_PROMPT)
     elif pc_online is False:
-        parts.append("Windows PC status: currently offline / unreachable.")
+        offline_text = "Windows PC status: currently offline / unreachable."
+        if can_wake:
+            offline_text += (
+                '\nAvailable action: set `action` to "wake_pc" ONLY if the user asks '
+                "to wake, boot, or turn on their Windows PC (otherwise keep `action` as null)."
+            )
+        parts.append(offline_text)
     if facts:
         parts.append(f"Known facts about the user:\n{_format_facts(facts)}")
     if tasks:
@@ -326,11 +336,14 @@ async def _run_agy(
 def _parse_reply(structured: dict) -> KovaReply:
     speech = structured.get("speech")
     subtitle = structured.get("subtitle")
+    action = structured.get("action")
     if speech is not None and not isinstance(speech, str):
         raise LLMError(f"Invalid speech value: {speech!r}")
     if not isinstance(subtitle, str):
         raise LLMError(f"Invalid subtitle value: {subtitle!r}")
-    return KovaReply(speech=speech, subtitle=subtitle)
+    if action is not None and not isinstance(action, str):
+        raise LLMError(f"Invalid action value: {action!r}")
+    return KovaReply(speech=speech, subtitle=subtitle, action=action)
 
 
 async def ask_kova(
@@ -342,11 +355,19 @@ async def ask_kova(
     tasks: Sequence[Task] = (),
     memories: Sequence[Memory] = (),
     pc_online: bool | None = None,
+    can_wake: bool = False,
     model: str = DEFAULT_MODEL,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> KovaReply:
     prompt = build_prompt(
-        text, source, history, facts, tasks, memories, pc_online=pc_online
+        text,
+        source,
+        history,
+        facts,
+        tasks,
+        memories,
+        pc_online=pc_online,
+        can_wake=can_wake,
     )
     structured = await _run_agy(
         prompt,

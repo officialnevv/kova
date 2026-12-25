@@ -13,6 +13,12 @@ from fastapi.testclient import TestClient
 import llm
 import main
 from devices.mcp_bridge import is_pc_online, pc_mcp_url
+from devices.wol import (
+    WoLError,
+    build_magic_packet,
+    parse_mac,
+    send_wake_on_lan,
+)
 from llm import (
     KovaReply,
     LLMError,
@@ -50,6 +56,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     db_path = tmp_path / "brain.db"
     monkeypatch.setattr(main, "DB_PATH", db_path)
     monkeypatch.delenv("KOVA_PC_MCP_URL", raising=False)
+    monkeypatch.delenv("KOVA_PC_MAC", raising=False)
+    monkeypatch.delenv("KOVA_PC_BROADCAST", raising=False)
 
     async def noop_extract(*args, **kwargs) -> MemoryUpdates:
         return _empty_updates()
@@ -581,3 +589,174 @@ def test_ask_handles_offline_pc_without_skip_permissions(monkeypatch: pytest.Mon
     assert "--dangerously-skip-permissions" not in args
     prompt = args[args.index("-p") + 1]
     assert "Windows PC status: currently offline / unreachable." in prompt
+    assert "wake_pc" not in prompt
+
+
+def test_wol_parse_mac_and_magic_packet() -> None:
+    expected = bytes.fromhex("aabbccddeeff")
+    assert parse_mac("AA:BB:CC:DD:EE:FF") == expected
+    assert parse_mac("aa-bb-cc-dd-ee-ff") == expected
+
+    packet = build_magic_packet("AA:BB:CC:DD:EE:FF")
+    assert len(packet) == 102
+    assert packet[:6] == b"\xff" * 6
+    assert packet[6:] == expected * 16
+
+    for bad in ["", "AABBCCDDEEFF", "AA:BB-CC:DD:EE:FF", "AA:BB:CC:DD:EE", "GG:BB:CC:DD:EE:FF"]:
+        with pytest.raises(WoLError):
+            parse_mac(bad)
+
+
+def test_wol_send_uses_env_and_broadcast_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[tuple[bytes, tuple[str, int], list[tuple[int, int, int]]]] = []
+
+    class FakeSocket:
+        def __init__(self, family: int, kind: int) -> None:
+            assert family == socket.AF_INET
+            assert kind == socket.SOCK_DGRAM
+            self.opts: list[tuple[int, int, int]] = []
+
+        def __enter__(self) -> FakeSocket:
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def setsockopt(self, level: int, optname: int, value: int) -> None:
+            self.opts.append((level, optname, value))
+
+        def sendto(self, data: bytes, address: tuple[str, int]) -> int:
+            sent.append((data, address, list(self.opts)))
+            return len(data)
+
+    monkeypatch.setattr("devices.wol.socket.socket", FakeSocket)
+    monkeypatch.setenv("KOVA_PC_MAC", "01:23:45:67:89:ab")
+
+    packet = send_wake_on_lan()
+    assert len(packet) == 102
+    assert sent[0][0] == packet
+    assert sent[0][1] == ("255.255.255.255", 9)
+    assert (socket.SOL_SOCKET, socket.SO_BROADCAST, 1) in sent[0][2]
+
+    monkeypatch.setenv("KOVA_PC_BROADCAST", "192.168.1.255")
+    send_wake_on_lan()
+    assert sent[1][1] == ("192.168.1.255", 9)
+
+
+def test_ask_triggers_wol_when_pc_offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+    wol_calls = 0
+
+    class FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            payload = {
+                "status": "SUCCESS",
+                "structured_output": {
+                    "speech": "Waking your PC now.",
+                    "subtitle": "Waking PC",
+                    "action": "wake_pc",
+                },
+            }
+            return json.dumps(payload).encode("utf-8"), b""
+
+    async def fake_exec(*args, **kwargs):
+        captured["args"] = args
+        return FakeProc()
+
+    async def always_offline() -> bool:
+        return False
+
+    def fake_wol() -> bytes:
+        nonlocal wol_calls
+        wol_calls += 1
+        return b"\xff" * 102
+
+    monkeypatch.setenv("KOVA_PC_MCP_URL", "http://127.0.0.1:8000/mcp")
+    monkeypatch.setenv("KOVA_PC_MAC", "AA:BB:CC:DD:EE:FF")
+    monkeypatch.setattr(main, "is_pc_online", always_offline)
+    monkeypatch.setattr(main, "send_wake_on_lan", fake_wol)
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/agy")
+    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
+
+    response = client.post("/ask", json={"text": "Boot my PC", "source": "phone"})
+    assert response.status_code == 200
+    assert response.json() == {"speech": "Waking your PC now.", "subtitle": "Waking PC"}
+    assert wol_calls == 1
+
+    args = captured["args"]
+    prompt = args[args.index("-p") + 1]
+    assert 'set `action` to "wake_pc"' in prompt
+
+
+def test_ask_does_not_expose_or_trigger_wol_when_pc_online(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+    wol_calls = 0
+
+    class FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            payload = {
+                "status": "SUCCESS",
+                "structured_output": {
+                    "speech": "Your PC is already on.",
+                    "subtitle": "PC already on",
+                    "action": "wake_pc",
+                },
+            }
+            return json.dumps(payload).encode("utf-8"), b""
+
+    async def fake_exec(*args, **kwargs):
+        captured["args"] = args
+        return FakeProc()
+
+    async def always_online() -> bool:
+        return True
+
+    def fake_wol() -> bytes:
+        nonlocal wol_calls
+        wol_calls += 1
+        return b"\xff" * 102
+
+    monkeypatch.setenv("KOVA_PC_MCP_URL", "http://127.0.0.1:8000/mcp")
+    monkeypatch.setenv("KOVA_PC_MAC", "AA:BB:CC:DD:EE:FF")
+    monkeypatch.setattr(main, "is_pc_online", always_online)
+    monkeypatch.setattr(main, "send_wake_on_lan", fake_wol)
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/agy")
+    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
+
+    response = client.post("/ask", json={"text": "Boot my PC", "source": "phone"})
+    assert response.status_code == 200
+    assert wol_calls == 0
+
+    args = captured["args"]
+    prompt = args[args.index("-p") + 1]
+    assert "wake_pc" not in prompt
+
+
+def test_ask_returns_502_when_wol_fails(
+    monkeypatch: pytest.MonkeyPatch, isolated_env: Path
+) -> None:
+    async def always_offline() -> bool:
+        return False
+
+    async def fake_ask(*args, **kwargs) -> KovaReply:
+        return KovaReply(speech="Waking your PC.", subtitle="Waking PC", action="wake_pc")
+
+    def failing_wol() -> bytes:
+        raise WoLError("bad mac")
+
+    monkeypatch.setenv("KOVA_PC_MCP_URL", "http://127.0.0.1:8000/mcp")
+    monkeypatch.setenv("KOVA_PC_MAC", "invalid")
+    monkeypatch.setattr(main, "is_pc_online", always_offline)
+    monkeypatch.setattr(main, "ask_kova", fake_ask)
+    monkeypatch.setattr(main, "send_wake_on_lan", failing_wol)
+
+    response = client.post("/ask", json={"text": "Boot my PC", "source": "phone"})
+    assert response.status_code == 502
+    assert "bad mac" in response.json()["detail"]
+    assert recent_events(db_path=isolated_env) == []

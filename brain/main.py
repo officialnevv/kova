@@ -9,6 +9,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException
 from pydantic import BaseModel, field_validator
 
 from devices.mcp_bridge import is_pc_online, pc_mcp_url
+from devices.wol import WoLError, pc_mac, send_wake_on_lan
 from llm import DEFAULT_MODEL, LLMError, LLMTimeoutError, ask_kova, extract_memory_updates
 from memory import (
     DEFAULT_DB_PATH,
@@ -90,6 +91,7 @@ async def ask(request: AskRequest, background_tasks: BackgroundTasks) -> AskResp
     tasks = list_tasks(status="open", db_path=DB_PATH)
     memories = search_memories(request.text, db_path=DB_PATH)
     pc_online = await is_pc_online() if pc_mcp_url() else None
+    can_wake = pc_online is False and pc_mac() is not None
 
     try:
         reply = await ask_kova(
@@ -100,11 +102,18 @@ async def ask(request: AskRequest, background_tasks: BackgroundTasks) -> AskResp
             tasks=tasks,
             memories=memories,
             pc_online=pc_online,
+            can_wake=can_wake,
         )
     except LLMTimeoutError as exc:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except LLMError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if can_wake and reply.action == "wake_pc":
+        try:
+            send_wake_on_lan()
+        except WoLError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     assistant_text = (
         reply.speech.strip()
