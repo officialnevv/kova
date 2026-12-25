@@ -55,6 +55,7 @@ def _empty_updates() -> MemoryUpdates:
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     db_path = tmp_path / "brain.db"
     monkeypatch.setattr(main, "DB_PATH", db_path)
+    monkeypatch.setattr(llm, "_pc_mcp_enabled", None)
     monkeypatch.delenv("KOVA_PC_MCP_URL", raising=False)
     monkeypatch.delenv("KOVA_PC_MAC", raising=False)
     monkeypatch.delenv("KOVA_PC_BROADCAST", raising=False)
@@ -760,3 +761,93 @@ def test_ask_returns_502_when_wol_fails(
     assert response.status_code == 502
     assert "bad mac" in response.json()["detail"]
     assert recent_events(db_path=isolated_env) == []
+
+
+def test_sync_pc_mcp_toggles_only_on_state_transitions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    online = False
+
+    class FakeProc:
+        def __init__(self, args: tuple[str, ...]) -> None:
+            self.args = args
+            self.returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            if len(self.args) > 1 and self.args[1] == "mcp":
+                return b"", b""
+            payload = {
+                "status": "SUCCESS",
+                "structured_output": {
+                    "speech": "Done.",
+                    "subtitle": "Done",
+                    "action": None,
+                },
+            }
+            return json.dumps(payload).encode("utf-8"), b""
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(args)
+        return FakeProc(args)
+
+    async def probe() -> bool:
+        return online
+
+    monkeypatch.setenv("KOVA_PC_MCP_URL", "http://127.0.0.1:8000/mcp")
+    monkeypatch.setattr(main, "is_pc_online", probe)
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/agy")
+    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
+
+    # Turn 1 (offline): disables windows-pc before agy -p.
+    assert client.post("/ask", json={"text": "Boot my PC", "source": "phone"}).status_code == 200
+    assert calls[0][1:4] == ("mcp", "disable", "windows-pc")
+    assert calls[1][1] == "-p"
+
+    # Turn 2 (still offline): zero extra mcp toggle calls.
+    calls.clear()
+    assert client.post("/ask", json={"text": "Still off?", "source": "phone"}).status_code == 200
+    assert len(calls) == 1
+    assert calls[0][1] == "-p"
+
+    # Turn 3 (transitions online): enables windows-pc before agy -p.
+    calls.clear()
+    online = True
+    assert client.post("/ask", json={"text": "Open Notepad", "source": "phone"}).status_code == 200
+    assert calls[0][1:4] == ("mcp", "enable", "windows-pc")
+    assert calls[1][1] == "-p"
+    assert "--dangerously-skip-permissions" in calls[1]
+
+    # Turn 4 (still online): zero extra mcp toggle calls.
+    calls.clear()
+    assert client.post("/ask", json={"text": "Check D drive", "source": "phone"}).status_code == 200
+    assert len(calls) == 1
+    assert calls[0][1] == "-p"
+
+
+def test_sync_pc_mcp_retries_after_failed_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts: list[tuple[str, ...]] = []
+    fail_first = True
+
+    class FakeProc:
+        def __init__(self, rc: int) -> None:
+            self.returncode = rc
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b"temporary error" if self.returncode else b""
+
+    async def fake_exec(*args, **kwargs):
+        nonlocal fail_first
+        attempts.append(args)
+        rc = 1 if fail_first else 0
+        fail_first = False
+        return FakeProc(rc)
+
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/fake/agy")
+    monkeypatch.setattr(llm.asyncio, "create_subprocess_exec", fake_exec)
+
+    asyncio.run(llm.sync_pc_mcp(False))
+    assert llm._pc_mcp_enabled is None
+    asyncio.run(llm.sync_pc_mcp(False))
+    assert llm._pc_mcp_enabled is False
+    assert len(attempts) == 2

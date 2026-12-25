@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -11,8 +12,13 @@ from pathlib import Path
 
 from memory import Event, Fact, Memory, NewMemory, NewTask, Task, TaskUpdate
 
+logger = logging.getLogger("kova.brain.llm")
 DEFAULT_MODEL = os.getenv("KOVA_MODEL") or "gemini-helium-low"
 DEFAULT_TIMEOUT_SECONDS = float(os.getenv("KOVA_LLM_TIMEOUT", "60"))
+PC_MCP_SERVER_NAME = os.getenv("KOVA_PC_MCP_NAME") or "windows-pc"
+
+_pc_mcp_lock = asyncio.Lock()
+_pc_mcp_enabled: bool | None = None
 
 RESPONSE_SCHEMA: dict = {
     "type": "object",
@@ -346,6 +352,48 @@ def _parse_reply(structured: dict) -> KovaReply:
     return KovaReply(speech=speech, subtitle=subtitle, action=action)
 
 
+async def sync_pc_mcp(enabled: bool) -> None:
+    """Toggle windows-pc in agy mcp only when the online/offline state changes."""
+    global _pc_mcp_enabled
+    if _pc_mcp_enabled is enabled:
+        return
+    async with _pc_mcp_lock:
+        if _pc_mcp_enabled is enabled:
+            return
+        agy_bin = shutil.which("agy")
+        if not agy_bin:
+            return
+        action = "enable" if enabled else "disable"
+        proc = await asyncio.create_subprocess_exec(
+            agy_bin,
+            "mcp",
+            action,
+            PC_MCP_SERVER_NAME,
+            cwd=str(_agy_cwd()),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            logger.warning("agy mcp %s %s timed out", action, PC_MCP_SERVER_NAME)
+            return
+        if proc.returncode == 0:
+            _pc_mcp_enabled = enabled
+        else:
+            err = stderr_bytes.decode("utf-8", errors="replace").strip()
+            logger.warning(
+                "agy mcp %s %s exited with %d: %s",
+                action,
+                PC_MCP_SERVER_NAME,
+                proc.returncode,
+                err,
+            )
+
+
 async def ask_kova(
     text: str,
     *,
@@ -359,6 +407,9 @@ async def ask_kova(
     model: str = DEFAULT_MODEL,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> KovaReply:
+    if pc_online is not None:
+        await sync_pc_mcp(pc_online)
+
     prompt = build_prompt(
         text,
         source,
