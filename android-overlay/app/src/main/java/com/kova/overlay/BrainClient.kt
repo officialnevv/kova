@@ -10,6 +10,7 @@ import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.URLEncoder
 
 data class BrainReply(
     val speech: String?,
@@ -21,6 +22,46 @@ data class PendingNotification(
     val id: Int,
     val title: String,
     val body: String,
+)
+
+data class SocialIncoming(
+    val app: String,
+    val sender: String,
+    val text: String,
+    val replyHandle: String? = null,
+    val conversation: String? = null,
+)
+
+data class PendingReply(
+    val id: Int,
+    val replyHandle: String,
+    val text: String,
+)
+
+data class OverviewTask(
+    val id: Int,
+    val description: String,
+    val person: String? = null,
+    val sourceApp: String? = null,
+    val dueAt: String? = null,
+    val status: String = "open",
+)
+
+data class OverviewFact(
+    val key: String,
+    val value: String,
+)
+
+data class OverviewMemory(
+    val id: Int,
+    val topic: String,
+    val summary: String,
+)
+
+data class BrainOverview(
+    val tasks: List<OverviewTask>,
+    val facts: List<OverviewFact>,
+    val memories: List<OverviewMemory>,
 )
 
 object BrainClient {
@@ -39,6 +80,36 @@ object BrainClient {
             .put("text", text.trim())
             .toString()
 
+    internal fun buildSocialIncomingJson(msg: SocialIncoming): String =
+        JSONObject()
+            .put("app", msg.app.trim())
+            .put("sender", msg.sender.trim())
+            .put("text", msg.text.trim())
+            .put("reply_handle", msg.replyHandle?.trim()?.ifEmpty { null } ?: JSONObject.NULL)
+            .put("conversation", msg.conversation?.trim()?.ifEmpty { null } ?: JSONObject.NULL)
+            .toString()
+
+    internal fun buildReplyAckJson(ok: Boolean, error: String? = null): String {
+        val json = JSONObject().put("ok", ok)
+        val cleanError = error?.trim()?.ifEmpty { null }
+        if (cleanError != null) {
+            json.put("error", cleanError)
+        }
+        return json.toString()
+    }
+
+    internal fun buildPendingNotificationsUrl(
+        baseUrl: String = DEFAULT_BASE_URL,
+        target: String? = "phone",
+    ): String {
+        val cleanTarget = target?.trim()?.ifEmpty { null }
+        return if (cleanTarget != null) {
+            "$baseUrl/notifications/pending?target=${URLEncoder.encode(cleanTarget, "UTF-8")}"
+        } else {
+            "$baseUrl/notifications/pending"
+        }
+    }
+
     internal fun isValidMediaPath(relativeUrl: String): Boolean {
         val trimmed = relativeUrl.trim()
         if (!trimmed.startsWith("/media/") || trimmed.length <= "/media/".length) return false
@@ -48,35 +119,23 @@ object BrainClient {
 
     internal fun parseReplyJson(body: String): BrainReply {
         val json = JSONObject(body)
-        // org.json.JSONObject.optString returns literal "null" for JSON null values.
-        val speech = if (json.isNull("speech")) null else json.optString("speech").trim().ifEmpty { null }
+        val speech = json.optNullableString("speech")
         val subtitle = json.optString("subtitle", "").trim()
-        val imageUrl = if (json.isNull("image_url")) null else json.optString("image_url").trim().ifEmpty { null }
+        val imageUrl = json.optNullableString("image_url")
         return BrainReply(speech = speech, subtitle = subtitle, imageUrl = imageUrl)
     }
 
     internal fun parseNotificationsJson(body: String): List<PendingNotification> {
-        val trimmed = body.trim()
-        if (trimmed.isEmpty()) return emptyList()
-        val array = when {
-            trimmed.startsWith("[") -> JSONArray(trimmed)
-            trimmed.startsWith("{") -> {
-                val obj = JSONObject(trimmed)
-                obj.optJSONArray("notifications") ?: obj.optJSONArray("items") ?: return emptyList()
-            }
-            else -> return emptyList()
-        }
-
+        val array = extractArray(body, "notifications", "items") ?: return emptyList()
         val out = ArrayList<PendingNotification>(array.length())
         for (i in 0 until array.length()) {
             val item = array.optJSONObject(i) ?: continue
             val id = item.optInt("id", -1)
             if (id < 0) continue
-            val title = if (item.isNull("title")) "" else item.optString("title").trim()
-            val rawBody = if (item.isNull("body")) "" else item.optString("body").trim()
-            val message = rawBody.ifEmpty {
-                if (item.isNull("message")) "" else item.optString("message").trim()
-            }
+            val title = item.optNullableString("title").orEmpty()
+            val message = item.optNullableString("body")
+                ?: item.optNullableString("message")
+                ?: ""
             if (title.isEmpty() && message.isEmpty()) continue
             out.add(
                 PendingNotification(
@@ -87,6 +146,75 @@ object BrainClient {
             )
         }
         return out
+    }
+
+    internal fun parsePendingRepliesJson(body: String): List<PendingReply> {
+        val array = extractArray(body, "replies", "items") ?: return emptyList()
+        val out = ArrayList<PendingReply>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val id = item.optInt("id", -1)
+            val handle = item.optNullableString("reply_handle") ?: continue
+            val text = item.optNullableString("text") ?: continue
+            if (id < 0) continue
+            out.add(PendingReply(id = id, replyHandle = handle, text = text))
+        }
+        return out
+    }
+
+    internal fun parseOverviewJson(body: String): BrainOverview {
+        val json = JSONObject(body)
+
+        val tasksArray = json.optJSONArray("tasks") ?: json.optJSONArray("open_tasks")
+        val tasks = ArrayList<OverviewTask>()
+        if (tasksArray != null) {
+            for (i in 0 until tasksArray.length()) {
+                val item = tasksArray.optJSONObject(i) ?: continue
+                val description = item.optNullableString("description")
+                    ?: item.optNullableString("title")
+                    ?: continue
+                tasks.add(
+                    OverviewTask(
+                        id = item.optInt("id", i),
+                        description = description,
+                        person = item.optNullableString("person"),
+                        sourceApp = item.optNullableString("source_app"),
+                        dueAt = item.optNullableString("due_at"),
+                        status = item.optNullableString("status") ?: "open",
+                    ),
+                )
+            }
+        }
+
+        val factsArray = json.optJSONArray("facts")
+        val facts = ArrayList<OverviewFact>()
+        if (factsArray != null) {
+            for (i in 0 until factsArray.length()) {
+                val item = factsArray.optJSONObject(i) ?: continue
+                val key = item.optNullableString("key") ?: continue
+                val value = item.optNullableString("value") ?: continue
+                facts.add(OverviewFact(key = key, value = value))
+            }
+        }
+
+        val memoriesArray = json.optJSONArray("memories") ?: json.optJSONArray("recent_memories")
+        val memories = ArrayList<OverviewMemory>()
+        if (memoriesArray != null) {
+            for (i in 0 until memoriesArray.length()) {
+                val item = memoriesArray.optJSONObject(i) ?: continue
+                val summary = item.optNullableString("summary") ?: continue
+                val topic = item.optNullableString("topic") ?: "Memory"
+                memories.add(
+                    OverviewMemory(
+                        id = item.optInt("id", i),
+                        topic = topic,
+                        summary = summary,
+                    ),
+                )
+            }
+        }
+
+        return BrainOverview(tasks = tasks, facts = facts, memories = memories)
     }
 
     suspend fun ask(
@@ -188,12 +316,117 @@ object BrainClient {
         }
     }
 
+    suspend fun postSocialIncoming(
+        msg: SocialIncoming,
+        baseUrl: String = DEFAULT_BASE_URL,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (msg.app.isBlank() || msg.sender.isBlank() || msg.text.isBlank()) return@withContext false
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("$baseUrl/social/incoming").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 4_000
+                readTimeout = 15_000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+            }
+            conn.outputStream.use { out ->
+                out.write(buildSocialIncomingJson(msg).toByteArray(Charsets.UTF_8))
+            }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    suspend fun fetchPendingReplies(
+        baseUrl: String = DEFAULT_BASE_URL,
+    ): List<PendingReply> = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("$baseUrl/social/replies/pending").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4_000
+                readTimeout = 5_000
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode !in 200..299) return@withContext emptyList()
+            val body = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            parsePendingRepliesJson(body)
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    suspend fun ackReply(
+        id: Int,
+        ok: Boolean,
+        error: String? = null,
+        baseUrl: String = DEFAULT_BASE_URL,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (id < 0) return@withContext false
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("$baseUrl/social/replies/$id/ack").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 4_000
+                readTimeout = 5_000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+            }
+            conn.outputStream.use { out ->
+                out.write(buildReplyAckJson(ok = ok, error = error).toByteArray(Charsets.UTF_8))
+            }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    suspend fun fetchOverview(
+        baseUrl: String = DEFAULT_BASE_URL,
+    ): Result<BrainOverview> = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("$baseUrl/overview").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4_000
+                readTimeout = 6_000
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                return@withContext Result.failure(IOException("Brain error ($code)"))
+            }
+            val body = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            Result.success(parseOverviewJson(body))
+        } catch (_: ConnectException) {
+            Result.failure(IOException("Brain offline"))
+        } catch (_: SocketTimeoutException) {
+            Result.failure(IOException("Brain timed out"))
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     suspend fun fetchPendingNotifications(
+        target: String? = "phone",
         baseUrl: String = DEFAULT_BASE_URL,
     ): List<PendingNotification> = withContext(Dispatchers.IO) {
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL("$baseUrl/notifications/pending").openConnection() as HttpURLConnection).apply {
+            val url = buildPendingNotificationsUrl(baseUrl = baseUrl, target = target)
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 4_000
                 readTimeout = 5_000
@@ -232,6 +465,23 @@ object BrainClient {
             conn?.disconnect()
         }
     }
+
+    private fun extractArray(body: String, vararg wrapperKeys: String): JSONArray? {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return null
+        return when {
+            trimmed.startsWith("[") -> JSONArray(trimmed)
+            trimmed.startsWith("{") -> {
+                val obj = JSONObject(trimmed)
+                wrapperKeys.firstNotNullOfOrNull { key -> obj.optJSONArray(key) }
+            }
+            else -> null
+        }
+    }
+
+    // org.json.JSONObject.optString returns literal "null" for JSON null values.
+    private fun JSONObject.optNullableString(key: String): String? =
+        if (isNull(key)) null else optString(key).trim().ifEmpty { null }
 
     private fun readBoundedBytes(conn: HttpURLConnection): ByteArray? {
         val input = conn.inputStream ?: return null

@@ -440,7 +440,7 @@ class AssistActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             isImageFullscreen = false
         }
 
-        val speech = reply.speech
+        val speech = reply.speech?.takeIf { KovaPrefs.isNaturalVoiceEnabled(this) }
         if (speech != null) {
             phase = OverlayPhase.Speaking
             activeJob?.cancel()
@@ -548,7 +548,13 @@ class AssistActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             phase = OverlayPhase.Viewing
             return
         }
-        startFollowUpWindow()
+        if (KovaPrefs.isFollowUpEnabled(this)) {
+            startFollowUpWindow()
+        } else if (hasPendingOrVisibleImage) {
+            phase = OverlayPhase.Viewing
+        } else {
+            scheduleDismiss(1_200L)
+        }
     }
 
     private fun handlePillTap() {

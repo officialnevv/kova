@@ -12,8 +12,6 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
-// shortcut: polls /notifications/pending when overlay opens and after each /ask turn;
-// Tier 4.1 NotificationListenerService will keep the app process alive for real-time polling without a foreground notification.
 object NotificationHelper {
     const val CHANNEL_ID = "kova_alerts"
     private const val CHANNEL_NAME = "Kova"
@@ -72,9 +70,9 @@ object NotificationHelper {
         }
     }
 
-    suspend fun pollAndNotify(context: Context) {
+    suspend fun pollAndNotify(context: Context, target: String = "phone") {
         if (!hasNotificationPermission(context)) return
-        val pending = BrainClient.fetchPendingNotifications()
+        val pending = BrainClient.fetchPendingNotifications(target = target)
         for (item in pending) {
             if (showNotification(context, item)) {
                 BrainClient.ackNotification(item.id)

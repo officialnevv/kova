@@ -29,8 +29,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -46,14 +48,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
 class OnboardingActivity : ComponentActivity() {
 
     private var hasMic by mutableStateOf(false)
     private var isDefaultAssistant by mutableStateOf(false)
+    private var hasMessageAccess by mutableStateOf(false)
     private var hasNotifications by mutableStateOf(true)
     private var promptedAssistant by mutableStateOf(false)
+    private var promptedMessageAccess by mutableStateOf(false)
     private var promptedNotifications by mutableStateOf(false)
 
     private val needsNotificationRuntimePermission: Boolean
@@ -82,11 +87,18 @@ class OnboardingActivity : ComponentActivity() {
         advanceSetupFlow()
     }
 
+    private val messageAccessLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        refreshPermissions()
+        advanceSetupFlow()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         if (isOnboardingDone(this)) {
-            openAssistAndFinish()
+            openSettingsAndFinish()
             return
         }
 
@@ -100,13 +112,16 @@ class OnboardingActivity : ComponentActivity() {
             KovaTheme {
                 MeetKovaScreen(
                     isDefaultAssistant = isDefaultAssistant,
+                    hasMessageAccess = hasMessageAccess,
                     hasMic = hasMic,
                     showNotificationsCard = needsNotificationRuntimePermission,
                     hasNotifications = hasNotifications,
                     canFinishNow = hasMic &&
                         (isDefaultAssistant || promptedAssistant) &&
+                        (hasMessageAccess || promptedMessageAccess) &&
                         (!needsNotificationRuntimePermission || hasNotifications || promptedNotifications),
                     onTapAssistant = { requestDefaultAssistant() },
+                    onTapMessageAccess = { requestMessageAccess() },
                     onTapMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                     onTapNotifications = { requestNotificationsPermission() },
                     onContinue = { handlePrimaryAction() },
@@ -127,6 +142,9 @@ class OnboardingActivity : ComponentActivity() {
         ) == PackageManager.PERMISSION_GRANTED
         isDefaultAssistant = getSystemService(RoleManager::class.java)
             ?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+        hasMessageAccess = NotificationManagerCompat
+            .getEnabledListenerPackages(this)
+            .contains(packageName)
         hasNotifications = NotificationHelper.hasNotificationPermission(this)
     }
 
@@ -134,6 +152,7 @@ class OnboardingActivity : ComponentActivity() {
         when {
             !hasMic -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
             !isDefaultAssistant && !promptedAssistant -> requestDefaultAssistant()
+            !hasMessageAccess && !promptedMessageAccess -> requestMessageAccess()
             needsNotificationRuntimePermission && !hasNotifications && !promptedNotifications ->
                 requestNotificationsPermission()
             else -> finishOnboarding()
@@ -144,9 +163,10 @@ class OnboardingActivity : ComponentActivity() {
         when {
             !hasMic -> Unit
             !isDefaultAssistant && !promptedAssistant -> requestDefaultAssistant()
+            !hasMessageAccess && !promptedMessageAccess -> requestMessageAccess()
             needsNotificationRuntimePermission && !hasNotifications && !promptedNotifications ->
                 requestNotificationsPermission()
-            isDefaultAssistant && (!needsNotificationRuntimePermission || hasNotifications) ->
+            isDefaultAssistant && hasMessageAccess && (!needsNotificationRuntimePermission || hasNotifications) ->
                 finishOnboarding()
         }
     }
@@ -156,6 +176,11 @@ class OnboardingActivity : ComponentActivity() {
             promptedNotifications = true
             notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    private fun requestMessageAccess() {
+        promptedMessageAccess = true
+        messageAccessLauncher.launch(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
     }
 
     private fun requestDefaultAssistant() {
@@ -171,36 +196,30 @@ class OnboardingActivity : ComponentActivity() {
 
     private fun finishOnboarding() {
         if (hasNotifications) NotificationHelper.ensureChannel(this)
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_ONBOARDING_DONE, true)
-            .apply()
-        openAssistAndFinish()
+        KovaPrefs.setOnboardingDone(this, true)
+        openSettingsAndFinish()
     }
 
-    private fun openAssistAndFinish() {
-        startActivity(Intent(this, AssistActivity::class.java))
+    private fun openSettingsAndFinish() {
+        startActivity(Intent(this, SettingsActivity::class.java))
         finish()
     }
 
     companion object {
-        private const val PREFS_NAME = "kova_prefs"
-        private const val KEY_ONBOARDING_DONE = "onboarding_done"
-
-        fun isOnboardingDone(context: Context): Boolean =
-            context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                .getBoolean(KEY_ONBOARDING_DONE, false)
+        fun isOnboardingDone(context: Context): Boolean = KovaPrefs.isOnboardingDone(context)
     }
 }
 
 @Composable
 private fun MeetKovaScreen(
     isDefaultAssistant: Boolean,
+    hasMessageAccess: Boolean,
     hasMic: Boolean,
     showNotificationsCard: Boolean,
     hasNotifications: Boolean,
     canFinishNow: Boolean,
     onTapAssistant: () -> Unit,
+    onTapMessageAccess: () -> Unit,
     onTapMic: () -> Unit,
     onTapNotifications: () -> Unit,
     onContinue: () -> Unit,
@@ -213,53 +232,66 @@ private fun MeetKovaScreen(
             .navigationBarsPadding()
             .padding(horizontal = 24.dp, vertical = 24.dp),
     ) {
-        Spacer(Modifier.height(16.dp))
-        KovaBadge(size = 56.dp)
-        Spacer(Modifier.height(24.dp))
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Spacer(Modifier.height(16.dp))
+            KovaBadge(size = 56.dp)
+            Spacer(Modifier.height(24.dp))
 
-        Text(
-            text = "Meet Kova",
-            color = KovaTextPrimary,
-            fontSize = 28.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(10.dp))
-        Text(
-            text = "Your personal assistant across phone, PC, and laptop. Allow these quick permissions once—you won't see this again.",
-            color = KovaTextMuted,
-            fontSize = 15.sp,
-            lineHeight = 22.sp,
-        )
+            Text(
+                text = "Meet Kova",
+                color = KovaTextPrimary,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "Your personal assistant across phone, PC, and laptop. Allow these quick permissions once—you won't see this again.",
+                color = KovaTextMuted,
+                fontSize = 15.sp,
+                lineHeight = 22.sp,
+            )
 
-        Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(28.dp))
 
-        PermissionCard(
-            index = "1",
-            title = "Default Assistant",
-            description = "Summon Kova anytime by holding the power button",
-            granted = isDefaultAssistant,
-            onClick = onTapAssistant,
-        )
-        Spacer(Modifier.height(14.dp))
-        PermissionCard(
-            index = "2",
-            title = "Microphone",
-            description = "Listen naturally whenever you speak to Kova",
-            granted = hasMic,
-            onClick = onTapMic,
-        )
-        if (showNotificationsCard) {
+            PermissionCard(
+                index = "1",
+                title = "Default Assistant",
+                description = "Summon Kova anytime by holding the power button",
+                granted = isDefaultAssistant,
+                onClick = onTapAssistant,
+            )
+            Spacer(Modifier.height(14.dp))
+            PermissionCard(
+                index = "2",
+                title = "Message Access",
+                description = "Read whitelisted chats and send quick replies for you",
+                granted = hasMessageAccess,
+                onClick = onTapMessageAccess,
+            )
             Spacer(Modifier.height(14.dp))
             PermissionCard(
                 index = "3",
-                title = "Notifications",
-                description = "Receive alerts and updates when Kova finishes tasks",
-                granted = hasNotifications,
-                onClick = onTapNotifications,
+                title = "Microphone",
+                description = "Listen naturally whenever you speak to Kova",
+                granted = hasMic,
+                onClick = onTapMic,
             )
+            if (showNotificationsCard) {
+                Spacer(Modifier.height(14.dp))
+                PermissionCard(
+                    index = "4",
+                    title = "Notifications",
+                    description = "Receive alerts and updates when Kova finishes tasks",
+                    granted = hasNotifications,
+                    onClick = onTapNotifications,
+                )
+            }
+            Spacer(Modifier.height(20.dp))
         }
-
-        Spacer(Modifier.weight(1f))
 
         Button(
             onClick = onContinue,
