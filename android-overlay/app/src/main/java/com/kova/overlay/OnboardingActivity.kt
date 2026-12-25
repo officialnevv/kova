@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -51,26 +52,34 @@ class OnboardingActivity : ComponentActivity() {
 
     private var hasMic by mutableStateOf(false)
     private var isDefaultAssistant by mutableStateOf(false)
+    private var hasNotifications by mutableStateOf(true)
     private var promptedAssistant by mutableStateOf(false)
+    private var promptedNotifications by mutableStateOf(false)
+
+    private val needsNotificationRuntimePermission: Boolean
+        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
     private val micLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasMic = granted
-        if (granted && !isDefaultAssistant && !promptedAssistant) {
-            requestDefaultAssistant()
-        } else if (granted && isDefaultAssistant) {
-            finishOnboarding()
-        }
+        if (granted) advanceSetupFlow()
+    }
+
+    private val notificationsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasNotifications = granted
+        promptedNotifications = true
+        if (granted) NotificationHelper.ensureChannel(this)
+        advanceSetupFlow()
     }
 
     private val assistantRoleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) {
         refreshPermissions()
-        if (hasMic && isDefaultAssistant) {
-            finishOnboarding()
-        }
+        advanceSetupFlow()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,9 +101,14 @@ class OnboardingActivity : ComponentActivity() {
                 MeetKovaScreen(
                     isDefaultAssistant = isDefaultAssistant,
                     hasMic = hasMic,
-                    canFinishNow = hasMic && (isDefaultAssistant || promptedAssistant),
+                    showNotificationsCard = needsNotificationRuntimePermission,
+                    hasNotifications = hasNotifications,
+                    canFinishNow = hasMic &&
+                        (isDefaultAssistant || promptedAssistant) &&
+                        (!needsNotificationRuntimePermission || hasNotifications || promptedNotifications),
                     onTapAssistant = { requestDefaultAssistant() },
                     onTapMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                    onTapNotifications = { requestNotificationsPermission() },
                     onContinue = { handlePrimaryAction() },
                 )
             }
@@ -113,13 +127,34 @@ class OnboardingActivity : ComponentActivity() {
         ) == PackageManager.PERMISSION_GRANTED
         isDefaultAssistant = getSystemService(RoleManager::class.java)
             ?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+        hasNotifications = NotificationHelper.hasNotificationPermission(this)
     }
 
     private fun handlePrimaryAction() {
         when {
             !hasMic -> micLauncher.launch(Manifest.permission.RECORD_AUDIO)
             !isDefaultAssistant && !promptedAssistant -> requestDefaultAssistant()
+            needsNotificationRuntimePermission && !hasNotifications && !promptedNotifications ->
+                requestNotificationsPermission()
             else -> finishOnboarding()
+        }
+    }
+
+    private fun advanceSetupFlow() {
+        when {
+            !hasMic -> Unit
+            !isDefaultAssistant && !promptedAssistant -> requestDefaultAssistant()
+            needsNotificationRuntimePermission && !hasNotifications && !promptedNotifications ->
+                requestNotificationsPermission()
+            isDefaultAssistant && (!needsNotificationRuntimePermission || hasNotifications) ->
+                finishOnboarding()
+        }
+    }
+
+    private fun requestNotificationsPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            promptedNotifications = true
+            notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -135,6 +170,7 @@ class OnboardingActivity : ComponentActivity() {
     }
 
     private fun finishOnboarding() {
+        if (hasNotifications) NotificationHelper.ensureChannel(this)
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_ONBOARDING_DONE, true)
@@ -161,9 +197,12 @@ class OnboardingActivity : ComponentActivity() {
 private fun MeetKovaScreen(
     isDefaultAssistant: Boolean,
     hasMic: Boolean,
+    showNotificationsCard: Boolean,
+    hasNotifications: Boolean,
     canFinishNow: Boolean,
     onTapAssistant: () -> Unit,
     onTapMic: () -> Unit,
+    onTapNotifications: () -> Unit,
     onContinue: () -> Unit,
 ) {
     Column(
@@ -186,7 +225,7 @@ private fun MeetKovaScreen(
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            text = "Your personal assistant across phone, PC, and laptop. Allow two quick permissions once—you won't see this again.",
+            text = "Your personal assistant across phone, PC, and laptop. Allow these quick permissions once—you won't see this again.",
             color = KovaTextMuted,
             fontSize = 15.sp,
             lineHeight = 22.sp,
@@ -209,6 +248,16 @@ private fun MeetKovaScreen(
             granted = hasMic,
             onClick = onTapMic,
         )
+        if (showNotificationsCard) {
+            Spacer(Modifier.height(14.dp))
+            PermissionCard(
+                index = "3",
+                title = "Notifications",
+                description = "Receive alerts and updates when Kova finishes tasks",
+                granted = hasNotifications,
+                onClick = onTapNotifications,
+            )
+        }
 
         Spacer(Modifier.weight(1f))
 
