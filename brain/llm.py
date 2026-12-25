@@ -14,11 +14,32 @@ from memory import Event, Fact, Memory, NewMemory, NewTask, Task, TaskUpdate
 
 logger = logging.getLogger("kova.brain.llm")
 DEFAULT_MODEL = os.getenv("KOVA_MODEL") or "gemini-helium-low"
+DEFAULT_COMPLEX_MODEL = "gemini-helium-medium"
 DEFAULT_TIMEOUT_SECONDS = float(os.getenv("KOVA_LLM_TIMEOUT", "60"))
 PC_MCP_SERVER_NAME = os.getenv("KOVA_PC_MCP_NAME") or "windows-pc"
 
 _pc_mcp_lock = asyncio.Lock()
 _pc_mcp_enabled: bool | None = None
+
+_COMPLEX_PHRASES = (
+    "troubleshoot",
+    "debug",
+    "diagnose",
+    "step by step",
+    "multi-step",
+    "workflow",
+    "why isn't",
+    "why is my",
+    "not working",
+    "fix my",
+    "configure",
+    "install and",
+    " and then ",
+    " after that ",
+    " then launch ",
+    " then open ",
+    " then run ",
+)
 
 RESPONSE_SCHEMA: dict = {
     "type": "object",
@@ -27,7 +48,18 @@ RESPONSE_SCHEMA: dict = {
         "subtitle": {"type": "string"},
         "action": {
             "type": ["string", "null"],
-            "enum": ["wake_pc", "screenshot_pc", "notify_phone", None],
+            "enum": [
+                "wake_pc",
+                "screenshot_pc",
+                "notify_phone",
+                "direct_reply",
+                "spotify",
+                "pc_volume",
+                "clipboard_sync",
+                "start_workflow",
+                "confirm_destructive",
+                None,
+            ],
         },
         "notification": {
             "type": ["object", "null"],
@@ -38,8 +70,26 @@ RESPONSE_SCHEMA: dict = {
             "required": ["title", "body"],
             "additionalProperties": False,
         },
+        "reply": {
+            "type": ["object", "null"],
+            "properties": {
+                "task_id": {"type": ["integer", "null"]},
+                "reply_handle": {"type": ["string", "null"]},
+                "text": {"type": "string"},
+            },
+            "required": ["task_id", "reply_handle", "text"],
+            "additionalProperties": False,
+        },
+        "action_payload_json": {"type": ["string", "null"]},
     },
-    "required": ["speech", "subtitle", "action", "notification"],
+    "required": [
+        "speech",
+        "subtitle",
+        "action",
+        "notification",
+        "reply",
+        "action_payload_json",
+    ],
     "additionalProperties": False,
 }
 
@@ -114,6 +164,27 @@ MEMORY_EXTRACTION_SCHEMA: dict = {
     "additionalProperties": False,
 }
 
+CONSOLIDATION_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "memories": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["topic", "summary", "tags"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["memories"],
+    "additionalProperties": False,
+}
+
 SYSTEM_PROMPT = """\
 You are Kova, a personal, cross-device AI assistant.
 Respond like a calm, concise, natural human — never robotic or wordy.
@@ -129,10 +200,18 @@ Output fields:
 or null for simple silent actions (like pausing music, changing volume, or muting) \
 where a subtle confirmation tick is enough.
 - subtitle: A brief visual caption (2 to 8 words) summarizing your reply or action.
-- action: null unless triggering `"notify_phone"` (when the user asks to send a \
-phone notification) or an available PC action listed below.
-- notification: `{"title": "...", "body": "..."}` when `action` is `"notify_phone"`, \
-otherwise null.\
+- action: null or one of:
+  - "notify_phone": send a notification (populate `notification`).
+  - "direct_reply": reply to an incoming chat task (populate `reply` with `task_id`, `reply_handle`, and `text`).
+  - "spotify": control Spotify silently via `action_payload_json` (`{"command": "play"|"pause"|"next"|"previous"|"volume", "query": ..., "percent": ...}`).
+  - "pc_volume": adjust Windows volume/app audio silently via `action_payload_json` (`{"app": ..., "level": ..., "delta": ..., "mute": ...}`).
+  - "clipboard_sync": store text to shared cross-OS clipboard via `action_payload_json` (`{"text": "..."}`).
+  - "start_workflow": start a chained background workflow via `action_payload_json` (`{"goal": "...", "steps": [...]}` with step types `direct_reply`, `boot_pc`, `wait_pc_online`, `pc_command`, `notify_user`).
+  - "confirm_destructive": REQUIRED before deleting files, shutting down/rebooting PC, formatting, or wiping data (unless user already confirmed). Do NOT run the destructive action; put `{"summary": "..."}` in `action_payload_json` and ask the user to confirm.
+  - Or an available PC action listed below.
+- notification: `{"title": "...", "body": "..."}` when `action` is `"notify_phone"`, otherwise null.
+- reply: `{"task_id": int|null, "reply_handle": str|null, "text": "..."}` when `action` is `"direct_reply"`, otherwise null.
+- action_payload_json: compact JSON string payload for `spotify`, `pc_volume`, `clipboard_sync`, `start_workflow`, or `confirm_destructive`, otherwise null.\
 """
 
 PC_TOOLS_PROMPT = """\
@@ -167,6 +246,11 @@ Ignore transient commands, small talk, or one-off questions (like pausing music,
 volume changes, or math). Return empty arrays for anything unchanged.\
 """
 
+CONSOLIDATION_PROMPT = """\
+Summarize the key notable topics, decisions, or events from these recent Kova interactions \
+into 0 to 3 concise long-term memories worth recalling later. Skip trivial commands or small talk.\
+"""
+
 
 @dataclass(slots=True)
 class NotificationPayload:
@@ -175,11 +259,20 @@ class NotificationPayload:
 
 
 @dataclass(slots=True)
+class ReplyPayload:
+    task_id: int | None
+    reply_handle: str | None
+    text: str
+
+
+@dataclass(slots=True)
 class KovaReply:
     speech: str | None
     subtitle: str
     action: str | None = None
     notification: NotificationPayload | None = None
+    reply: ReplyPayload | None = None
+    action_payload: dict | None = None
 
 
 @dataclass(slots=True)
@@ -197,6 +290,32 @@ class LLMError(RuntimeError):
 
 class LLMTimeoutError(LLMError):
     """Raised when the agy CLI does not finish within the timeout."""
+
+
+def complex_model() -> str:
+    return os.getenv("KOVA_COMPLEX_MODEL", "").strip() or DEFAULT_COMPLEX_MODEL
+
+
+def select_model(
+    text: str,
+    *,
+    pc_online: bool | None = None,
+    effort: str | None = None,
+    default_model: str = DEFAULT_MODEL,
+) -> str:
+    """Keep Low effort by default; escalate for complex troubleshooting or multi-app flows."""
+    if effort is not None:
+        normalized = effort.strip().lower()
+        if normalized in {"medium", "high", "complex"}:
+            return complex_model()
+        return default_model
+
+    lower = text.lower()
+    if any(phrase in lower for phrase in _COMPLEX_PHRASES):
+        return complex_model()
+    if pc_online is True and len(lower) >= 60 and "," in lower and " and " in lower:
+        return complex_model()
+    return default_model
 
 
 def _agy_cwd() -> Path:
@@ -223,6 +342,8 @@ def _format_task(task: Task) -> str:
         meta.append(f"via: {task.source_app}")
     if task.due_at:
         meta.append(f"due: {task.due_at}")
+    if task.reply_handle:
+        meta.append(f"reply_handle: {task.reply_handle}")
     suffix = f" ({', '.join(meta)})" if meta else ""
     return f"- [#{task.id}] {task.description}{suffix}"
 
@@ -242,6 +363,7 @@ def build_prompt(
     *,
     pc_online: bool | None = None,
     can_wake: bool = False,
+    confirmed: bool = False,
 ) -> str:
     parts = [SYSTEM_PROMPT]
     if pc_online is True:
@@ -254,6 +376,10 @@ def build_prompt(
                 "to wake, boot, or turn on their Windows PC (otherwise keep `action` as null)."
             )
         parts.append(offline_text)
+    if confirmed:
+        parts.append(
+            "CONFIRMATION: The user explicitly confirmed the pending destructive action — proceed now."
+        )
     if facts:
         parts.append(f"Known facts about the user:\n{_format_facts(facts)}")
     if tasks:
@@ -265,7 +391,7 @@ def build_prompt(
     if history:
         lines = "\n".join(_format_event(event) for event in history)
         parts.append(f"Recent context across devices (oldest to newest):\n{lines}")
-    if pc_online is not None or facts or tasks or memories or history:
+    if pc_online is not None or confirmed or facts or tasks or memories or history:
         parts.append(f"Current message:\nDevice: {source}\nUser: {text}")
     else:
         parts.append(f"Device: {source}\nUser: {text}")
@@ -375,6 +501,9 @@ def _parse_reply(structured: dict) -> KovaReply:
     subtitle = structured.get("subtitle")
     action = structured.get("action")
     raw_notification = structured.get("notification")
+    raw_reply = structured.get("reply")
+    raw_payload = structured.get("action_payload_json")
+
     if speech is not None and not isinstance(speech, str):
         raise LLMError(f"Invalid speech value: {speech!r}")
     if not isinstance(subtitle, str):
@@ -395,11 +524,43 @@ def _parse_reply(structured: dict) -> KovaReply:
             body=raw_notification["body"],
         )
 
+    reply_payload: ReplyPayload | None = None
+    if raw_reply is not None:
+        if not isinstance(raw_reply, dict) or not isinstance(raw_reply.get("text"), str):
+            raise LLMError(f"Invalid reply value: {raw_reply!r}")
+        task_id = raw_reply.get("task_id")
+        if task_id is not None and (isinstance(task_id, bool) or not isinstance(task_id, int)):
+            raise LLMError(f"Invalid reply.task_id value: {task_id!r}")
+        reply_handle = raw_reply.get("reply_handle")
+        if reply_handle is not None and not isinstance(reply_handle, str):
+            raise LLMError(f"Invalid reply.reply_handle value: {reply_handle!r}")
+        reply_payload = ReplyPayload(
+            task_id=task_id,
+            reply_handle=reply_handle,
+            text=raw_reply["text"],
+        )
+
+    action_payload: dict | None = None
+    if isinstance(raw_payload, dict):
+        action_payload = raw_payload
+    elif isinstance(raw_payload, str) and raw_payload.strip():
+        try:
+            parsed = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            raise LLMError(f"Invalid action_payload_json: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise LLMError("action_payload_json must decode to a JSON object.")
+        action_payload = parsed
+    elif raw_payload is not None and not isinstance(raw_payload, str):
+        raise LLMError(f"Invalid action_payload_json value: {raw_payload!r}")
+
     return KovaReply(
         speech=speech,
         subtitle=subtitle,
         action=action,
         notification=notification,
+        reply=reply_payload,
+        action_payload=action_payload,
     )
 
 
@@ -455,12 +616,19 @@ async def ask_kova(
     memories: Sequence[Memory] = (),
     pc_online: bool | None = None,
     can_wake: bool = False,
-    model: str = DEFAULT_MODEL,
+    confirmed: bool = False,
+    effort: str | None = None,
+    model: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> KovaReply:
     if pc_online is not None:
         await sync_pc_mcp(pc_online)
 
+    chosen_model = (
+        model
+        if model is not None
+        else select_model(text, pc_online=pc_online, effort=effort)
+    )
     prompt = build_prompt(
         text,
         source,
@@ -470,11 +638,12 @@ async def ask_kova(
         memories,
         pc_online=pc_online,
         can_wake=can_wake,
+        confirmed=confirmed,
     )
     structured = await _run_agy(
         prompt,
         RESPONSE_SCHEMA,
-        model=model,
+        model=chosen_model,
         timeout=timeout,
         skip_permissions=bool(pc_online),
     )
@@ -583,3 +752,37 @@ async def extract_memory_updates(
         tasks_add=tasks_add,
         tasks_update=tasks_update,
     )
+
+
+async def consolidate_memories(
+    events: Sequence[Event],
+    *,
+    model: str = DEFAULT_MODEL,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> list[NewMemory]:
+    if not events:
+        return []
+    lines = "\n".join(_format_event(e) for e in events)
+    prompt = f"{CONSOLIDATION_PROMPT}\n\nRecent interactions:\n{lines}"
+    structured = await _run_agy(
+        prompt,
+        CONSOLIDATION_SCHEMA,
+        model=model,
+        timeout=timeout,
+    )
+    raw = structured.get("memories")
+    if not isinstance(raw, list):
+        raise LLMError(f"Invalid consolidation payload: {structured!r}")
+    out: list[NewMemory] = []
+    for item in raw:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("topic"), str)
+            and isinstance(item.get("summary"), str)
+            and isinstance(item.get("tags"), list)
+            and all(isinstance(t, str) for t in item["tags"])
+        ):
+            out.append(
+                NewMemory(topic=item["topic"], summary=item["summary"], tags=item["tags"])
+            )
+    return out
